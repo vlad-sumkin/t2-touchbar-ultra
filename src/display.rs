@@ -92,7 +92,7 @@ fn try_open(path: &Path) -> Result<Display> {
         .first()
         .ok_or_else(|| anyhow!("connector has no mode"))?;
     let (physical_width, physical_height) = mode.size();
-    if physical_height / physical_width < 30 {
+    if physical_width == 0 || physical_height / physical_width < 30 {
         return Err(anyhow!("connector is not Touch-Bar-shaped"));
     }
 
@@ -172,6 +172,9 @@ fn try_open(path: &Path) -> Result<Display> {
         );
     }
     card.atomic_commit(AtomicCommitFlags::ALLOW_MODESET, request)?;
+    if let property::Value::Blob(blob_id) = mode_blob {
+        let _ = card.destroy_property_blob(blob_id);
+    }
     Ok(Display {
         card,
         mode,
@@ -218,13 +221,8 @@ impl Display {
             self.prev_pixels = vec![0; logical.len()];
         }
 
-        if logical == self.prev_pixels.as_slice() {
-            // Nothing changed on the entire display: skip copy, ioctl, and USB transmission
-            return Ok(());
-        }
-
         let mut min_x = usize::MAX;
-        let mut max_x = 0;
+        let mut max_x = 0usize;
 
         for y in 0..h {
             let row_offset = y * w;
@@ -233,12 +231,12 @@ impl Display {
             if log_row == prev_row {
                 continue;
             }
-            if let Some(first) = (0..w).find(|&x| log_row[x] != prev_row[x])
+            if let Some(first) = log_row.iter().zip(prev_row).position(|(a, b)| a != b)
                 && first < min_x
             {
                 min_x = first;
             }
-            if let Some(last) = (0..w).rposition(|x| log_row[x] != prev_row[x])
+            if let Some(last) = log_row.iter().zip(prev_row).rposition(|(a, b)| a != b)
                 && last > max_x
             {
                 max_x = last;
@@ -254,11 +252,15 @@ impl Display {
         for x in min_x..=max_x {
             let row_offset = x * self.stride;
             let row = &mut target[row_offset..row_offset + h * 4];
+            let row_u32 = unsafe {
+                std::slice::from_raw_parts_mut(row.as_mut_ptr() as *mut u32, h)
+            };
             for px in 0..h {
                 let y = h - 1 - px;
-                let pixel = logical[y * w + x];
-                self.prev_pixels[y * w + x] = pixel;
-                row[px * 4..px * 4 + 4].copy_from_slice(&pixel.to_le_bytes());
+                let idx = y * w + x;
+                let pixel = logical[idx];
+                self.prev_pixels[idx] = pixel;
+                row_u32[px] = pixel.to_le();
             }
         }
 

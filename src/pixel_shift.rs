@@ -14,7 +14,7 @@ pub struct PixelShiftManager {
     dir_x: i32,
     dir_y: i32,
     step_count: u32,
-    last_step_ms: u64,
+    last_step_ms: Option<u64>,
 }
 
 impl Default for PixelShiftManager {
@@ -31,18 +31,18 @@ impl PixelShiftManager {
             dir_x: 1,
             dir_y: 1,
             step_count: 0,
-            last_step_ms: 0,
+            last_step_ms: None,
         }
     }
 
     /// Advances the pixel shift state at most once every 30 seconds.
     pub fn step_time(&mut self, now_ms: u64) -> (f32, f32) {
-        if self.last_step_ms == 0 {
-            self.last_step_ms = now_ms;
+        let Some(last) = self.last_step_ms else {
+            self.last_step_ms = Some(now_ms);
             return self.get();
-        }
-        if now_ms.saturating_sub(self.last_step_ms) >= 30_000 {
-            self.last_step_ms = now_ms;
+        };
+        if now_ms.saturating_sub(last) >= 30_000 {
+            self.last_step_ms = Some(now_ms);
             self.step()
         } else {
             self.get()

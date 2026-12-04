@@ -56,11 +56,13 @@ use keys::{CustomAction, CustomKey};
 use levels::{Level, Reader as LevelReader};
 use mpris::{Mpris, Track};
 use policy::{Mode, PersistentState, TimeoutLearner};
-use predict::{Predictor, code_to_key, key_to_char, extract_context_at_cursor, is_word_char};
+use predict::{Predictor, code_to_key, key_to_char, extract_context_at_cursor};
 use renderer::{Action, Canvas, Layout, LevelKind, TrackLayout};
 use sleep::SleepEvent;
 use text_input::{TextInputEvent, TextInputWatcher};
 use touchid::TouchIdState;
+
+const MAX_INPUT_CHARS: usize = 2048;
 
 /// How long the esc key stays lit after it was used on the dark bar, so even
 /// a quick tap is visible.
@@ -69,12 +71,14 @@ const ESC_LINGER_MS: u64 = 150;
 const LEVEL_LINGER_MS: u64 = 700;
 const LEVEL_FADE_MS: u64 = 350;
 const LEVEL_FRAME_MS: u64 = 33;
+/// Step interval below which a 2/3-finger level swipe switches from
+/// 1%-per-click fine feedback to 5%-per-click fast feedback.
+const LEVEL_FAST_STEP_MS: u64 = 90;
 const ACTIVITY_FADE_MS: u64 = 700;
 const ACTIVITY_FRAME_MS: u64 = 33;
 /// The desktop applies a volume or brightness key asynchronously, so the
 /// value is read back repeatedly for a short while after each step.
 const LEVEL_POLL_MS: u64 = 50;
-const LEVEL_POLL_WINDOW_MS: u64 = 600;
 /// The level feedback crossfades to the other side of the fingers once
 /// they pass the middle of the bar by this much.
 const LEVEL_SIDE_HYSTERESIS_PX: f64 = 60.0;
@@ -146,8 +150,6 @@ enum Contact {
     MediaScrubbing,
     ColorRibbon,
     EmojiScroll,
-    #[allow(dead_code)]
-    WindowButton(u64, f64, f64),
 }
 
 /// Crossfade from the previous row to the current one.
@@ -206,7 +208,145 @@ struct WordToast {
     def: lookup::WordDefinition,
     start_ms: u64,
     expire_ms: u64,
+    next_frame_ms: u64,
     is_fast: bool,
+}
+
+enum AsyncUiCmd {
+    CopyAndType {
+        text: String,
+        copy_to_clipboard: bool,
+        restore_clipboard: bool,
+    },
+    PasteFromClipboardHistory {
+        text: String,
+    },
+    CopyText {
+        text: String,
+    },
+}
+
+fn spawn_async_ui_worker() -> std::sync::mpsc::Sender<AsyncUiCmd> {
+    let (tx, rx) = std::sync::mpsc::channel::<AsyncUiCmd>();
+    let _ = std::thread::Builder::new()
+        .name("ui-cmd-worker".into())
+        .spawn(move || {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    AsyncUiCmd::CopyAndType {
+                        text,
+                        copy_to_clipboard,
+                        restore_clipboard,
+                    } => {
+                        if copy_to_clipboard {
+                            let _ = Command::new("wl-copy")
+                                .arg(&text)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                        let typed = Command::new("wtype")
+                            .arg(&text)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        if !typed && restore_clipboard {
+                            let prev_clip = Command::new("wl-paste")
+                                .arg("--no-newline")
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success() && !o.stdout.is_empty())
+                                .map(|o| o.stdout);
+                            let _ = Command::new("wl-copy")
+                                .arg(&text)
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                            let _ = Command::new("wtype")
+                                .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                            std::thread::sleep(Duration::from_millis(150));
+                            if let Some(prev) = prev_clip {
+                                if let Ok(mut child) = Command::new("wl-copy")
+                                    .stdin(Stdio::piped())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn()
+                                {
+                                    if let Some(mut stdin) = child.stdin.take() {
+                                        let _ = stdin.write_all(&prev);
+                                    }
+                                    let _ = child.wait();
+                                }
+                            } else {
+                                let _ = Command::new("wl-copy")
+                                    .arg("-c")
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .status();
+                            }
+                        }
+                    }
+                    AsyncUiCmd::PasteFromClipboardHistory { text } => {
+                        let prev_clip = Command::new("wl-paste")
+                            .args(["-t", "text", "-n"])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| o.stdout);
+                        if let Ok(mut child) = Command::new("wl-copy")
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(text.as_bytes());
+                            }
+                            let _ = child.wait();
+                        }
+                        let _ = Command::new("wtype")
+                            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                        std::thread::sleep(Duration::from_millis(200));
+                        if let Some(prev) = prev_clip {
+                            if let Ok(mut child) = Command::new("wl-copy")
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .spawn()
+                            {
+                                if let Some(mut stdin) = child.stdin.take() {
+                                    let _ = stdin.write_all(&prev);
+                                }
+                                let _ = child.wait();
+                            }
+                        }
+                    }
+                    AsyncUiCmd::CopyText { text } => {
+                        if let Ok(mut child) = Command::new("wl-copy")
+                            .stdin(Stdio::piped())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(text.as_bytes());
+                            }
+                            let _ = child.wait();
+                        }
+                    }
+                }
+            }
+        });
+    tx
 }
 
 struct BacklightFade {
@@ -229,17 +369,23 @@ struct MediaHold {
     forward: bool,
     next_ms: u64,
     seeking_since: Option<u64>,
-    player: Option<String>,
 }
 
 /// A first touch held back for `two_finger_window_ms`. On the dark bar it
 /// becomes a wake, on the lit bar a key press, unless a second finger joins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleWidgetTap {
+    KeyboardLayout,
+    CopySelected,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingTouch {
     slot: u32,
     deadline_ms: u64,
     dark: bool,
     button: Option<usize>,
+    idle_tap: Option<(IdleWidgetTap, f64)>,
 }
 
 struct Runtime {
@@ -281,10 +427,19 @@ struct Runtime {
     level_stepped: bool,
     /// The stop the level sits at was already felt as a firm click.
     level_stop_felt: bool,
+    /// Accumulated swipe steps since the last level haptic tick.
+    level_haptic_accum: i32,
+    /// Timestamp of the previous 1% level swipe step (for slow vs. fast haptics).
+    level_last_step_ms: u64,
+    /// Pending level delta accumulated during a 2/3-finger swipe, applied on release.
+    level_pending_steps: i32,
+    /// Last timestamp when `flush_level` presented a frame (caps USB transfer rate).
+    level_last_present_ms: u64,
     activity_deadline_ms: Option<u64>,
     activity_dimmed: bool,
     activity_restore_brightness: Option<u32>,
     activity_max_brightness: Option<u32>,
+    activity_max_failed: bool,
     activity_esc_shown: bool,
     activity_current_brightness: Option<u32>,
     backlight_fade: Option<BacklightFade>,
@@ -309,7 +464,7 @@ struct Runtime {
     backlight: Backlight,
     keyboard: VirtualKeyboard,
     haptic: Haptic,
-    pressed_physical_keys: std::collections::HashSet<u32>,
+    pressed_physical_keys: Vec<u32>,
     physical_escape: bool,
     /// Personal keys from keys.toml, shown in the special row.
     custom_keys: Vec<CustomKey>,
@@ -319,11 +474,13 @@ struct Runtime {
     animation_start_ms: u64,
     next_animation_ms: Option<u64>,
     pixel_shift: pixel_shift::PixelShiftManager,
-    last_activity_ms: u64,
     last_touchbar_activity_ms: u64,
     idle_sleeping: bool,
     idle_dimmed: bool,
     active_window: Option<niri::ActiveWindow>,
+    cached_is_agy: bool,
+    cached_text_input_allowed: bool,
+    cached_text_input_direct_target: bool,
     cached_workspace: Option<niri::WorkspaceInfo>,
     next_idle_scroll_ms: Option<u64>,
     last_polled_step: Option<u64>,
@@ -338,7 +495,6 @@ struct Runtime {
     media_length_us: Option<u64>,
     media_is_playing: bool,
     media_position_sampled_at_ms: u64,
-    media_last_query_ms: u64,
     mode_swipe: Option<ModeSwipeState>,
     theme_path: std::path::PathBuf,
     last_theme_mtime: Option<std::time::SystemTime>,
@@ -356,10 +512,9 @@ struct Runtime {
     last_applied_word: Option<String>,
     shift_down: bool,
     repeat_key: Option<(u32, u64)>,
-    space_down: bool,
-    scrubbing: Option<(u32, f64, f64)>,
     text_input_focused: bool,
     text_input_has_surrounding: bool,
+    current_selection: Option<String>,
     media_scrubbing: Option<(u32, f64, bool)>,
     media_scrub_progress: Option<f32>,
     media_scrub_display_until_ms: Option<u64>,
@@ -374,6 +529,8 @@ struct Runtime {
     workspace_windows: Vec<niri::NiriWindowItem>,
     clipboard_manager: clipboard::ClipboardManager,
     word_toast: Option<WordToast>,
+    next_quiet_check_ms: u64,
+    async_cmd_tx: std::sync::mpsc::Sender<AsyncUiCmd>,
 }
 
 impl Runtime {
@@ -419,7 +576,6 @@ impl Runtime {
             profile: mechpad::SwitchProfile::parse(&config.haptic_keyboard_profile)
                 .unwrap_or(mechpad::SwitchProfile::CherryMxBlue),
             intensity: config.haptic_keyboard_intensity,
-            key_up: config.haptic_keyboard_key_up,
             acoustics: config.haptic_keyboard_acoustics,
             mute_with_audio: config.haptic_mute_with_audio,
         };
@@ -431,6 +587,10 @@ impl Runtime {
         );
         let init_vol = levels::volume();
         haptic.set_system_muted(init_vol.muted || init_vol.percent == Some(0));
+        haptic.set_quiet_mode(config.is_quiet_now());
+        let clipboard_enabled = config.clipboard_history;
+        let (cached_is_agy, cached_text_input_allowed, cached_text_input_direct_target) =
+            compute_window_flags(&config, None);
         let (level_reader, level_wake) = LevelReader::spawn()?;
         level_wake.set_nonblocking(true)?;
         let (predictor, predict_wake) = Predictor::new();
@@ -475,10 +635,15 @@ impl Runtime {
             level_frame_ms: None,
             level_stepped: false,
             level_stop_felt: false,
+            level_haptic_accum: 0,
+            level_last_step_ms: 0,
+            level_pending_steps: 0,
+            level_last_present_ms: 0,
             activity_deadline_ms,
             activity_dimmed,
             activity_restore_brightness,
             activity_max_brightness: None,
+            activity_max_failed: false,
             activity_esc_shown: false,
             activity_current_brightness: initial_keyboard_brightness,
             backlight_fade: None,
@@ -501,7 +666,7 @@ impl Runtime {
             backlight,
             keyboard: VirtualKeyboard::open(&custom_codes)?,
             haptic,
-            pressed_physical_keys: std::collections::HashSet::new(),
+            pressed_physical_keys: Vec::with_capacity(16),
             physical_escape,
             custom_keys,
             custom_items,
@@ -510,12 +675,14 @@ impl Runtime {
             animation_start_ms: 0,
             next_animation_ms: None,
             pixel_shift: pixel_shift::PixelShiftManager::new(),
-            last_activity_ms: 0,
             last_touchbar_activity_ms: 0,
             idle_sleeping: false,
             idle_dimmed: false,
-            active_window: niri::query_focused_window(),
-            cached_workspace: niri::query_workspaces().0,
+            active_window: None,
+            cached_is_agy,
+            cached_text_input_allowed,
+            cached_text_input_direct_target,
+            cached_workspace: None,
             next_idle_scroll_ms: None,
             last_polled_step: None,
             cached_clock: None,
@@ -523,13 +690,12 @@ impl Runtime {
             cached_ram: status::read_ram_percent(),
             cached_cpu: status::read_cpu_percent(),
             cached_cpu_temp: status::read_cpu_temp(),
-            cached_keyboard_layout: niri::query_keyboard_layout(),
+            cached_keyboard_layout: None,
             cached_brightness: levels::brightness().percent,
             media_position_us: None,
             media_length_us: None,
             media_is_playing: true,
             media_position_sampled_at_ms: 0,
-            media_last_query_ms: 0,
             mode_swipe: None,
             theme_path,
             last_theme_mtime,
@@ -547,10 +713,9 @@ impl Runtime {
             last_applied_word: None,
             shift_down: false,
             repeat_key: None,
-            space_down: false,
-            scrubbing: None,
             text_input_focused: false,
             text_input_has_surrounding: false,
+            current_selection: None,
             media_scrubbing: None,
             media_scrub_progress: None,
             media_scrub_display_until_ms: None,
@@ -562,9 +727,11 @@ impl Runtime {
             emoji_scroll_offset: 0.0,
             emoji_scroll_active: false,
             emoji_scroll_last_centroid: None,
-            workspace_windows: niri::query_windows(),
-            clipboard_manager: clipboard::ClipboardManager::new(),
+            workspace_windows: Vec::new(),
+            clipboard_manager: clipboard::ClipboardManager::new(clipboard_enabled),
             word_toast: None,
+            next_quiet_check_ms: 5_000,
+            async_cmd_tx: spawn_async_ui_worker(),
         })
     }
 
@@ -621,12 +788,21 @@ impl Runtime {
 
     fn on_suspend(&mut self) {
         self.pressed_physical_keys.clear();
+        self.active_modifiers.clear();
+        self.shift_down = false;
+        self.repeat_key = None;
         self.haptic.on_suspend();
     }
 
     fn on_resume(&mut self) {
         self.pressed_physical_keys.clear();
+        self.active_modifiers.clear();
+        self.shift_down = false;
+        self.repeat_key = None;
+        self.backlight.invalidate();
         self.haptic.on_resume();
+        self.haptic.set_quiet_mode(self.config.is_quiet_now());
+        self.refresh_key_level();
         self.level_reader.request(LevelKind::Volume);
         self.level_reader.request(LevelKind::Brightness);
     }
@@ -658,17 +834,11 @@ impl Runtime {
                     self.emoji_scroll_offset,
                 );
             } else {
-                let line_str: String = self.input_chars.iter().collect();
                 let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
-                let (prefix, prefix_len) = if self.next_word_mode {
-                    ("", 0)
+                let prefix = if self.next_word_mode {
+                    ""
                 } else {
-                    (ctx.current_prefix.as_str(), ctx.current_prefix.chars().count())
-                };
-                let preview = if self.text_input_has_surrounding && !line_str.trim().is_empty() {
-                    Some((line_str.as_str(), self.cursor_pos, prefix_len))
-                } else {
-                    None
+                    ctx.current_prefix.as_str()
                 };
                 let clip_entries = if self.suggestions.is_empty() && prefix.is_empty() {
                     self.clipboard_manager.items()
@@ -680,8 +850,8 @@ impl Runtime {
                     &self.suggestions,
                     prefix,
                     self.physical_escape,
-                    preview,
                     &clip_entries,
+                    self.current_selection.is_some(),
                 );
             }
             self.canvas.keys(&self.layout, self.active_button);
@@ -744,7 +914,7 @@ impl Runtime {
             return Ok(());
         }
         let now = self.now_ms();
-        self.last_activity_ms = now;
+        self.last_touchbar_activity_ms = now;
         self.idle_sleeping = false;
         self.refresh_key_level();
         if !self.visible {
@@ -761,6 +931,9 @@ impl Runtime {
         self.toast = None;
         self.layer_fade = None;
         self.mode_swipe = None;
+        self.media_scrubbing = None;
+        self.media_scrub_progress = None;
+        self.media_scrub_display_until_ms = None;
         if quarantine_touch {
             self.touches_armed = false;
         }
@@ -862,8 +1035,7 @@ impl Runtime {
             self.cached_clock = Some(status::read_clock_data());
         }
 
-        self.refresh_key_level();
-        self.canvas.set_level(self.key_level);
+        self.canvas.set_level(if self.idle_dimmed { 32 } else { self.key_level });
 
         let esc_index = (!self.physical_escape)
             .then(|| {
@@ -906,6 +1078,14 @@ impl Runtime {
             self.media_is_playing = is_playing;
             self.media_position_sampled_at_ms = now;
         }
+        if self.media_scrubbing.is_none()
+            && self
+                .media_scrub_display_until_ms
+                .is_some_and(|until| now >= until)
+        {
+            self.media_scrub_display_until_ms = None;
+            self.media_scrub_progress = None;
+        }
         let media_progress = self.media_scrub_progress.or_else(|| self.current_media_progress(now));
         let mut scrub_display_text: Option<String> = None;
         if self.media_scrubbing.is_some()
@@ -925,7 +1105,6 @@ impl Runtime {
         }
         let media_track = scrub_display_text.as_deref().or(self.current_track.as_deref());
         let clock_data = self.cached_clock.as_ref().unwrap();
-        self.canvas.workspace_windows = self.workspace_windows.clone();
 
         let (needs_fast_anim, next_transition_ms) = self.canvas.idle_status_bar(
             esc_param,
@@ -943,6 +1122,7 @@ impl Runtime {
             cpu_percent,
             cpu_temp,
             self.cached_keyboard_layout.as_deref(),
+            self.current_selection.is_some(),
             shift,
             now,
         );
@@ -954,7 +1134,7 @@ impl Runtime {
             (None, None) => None,
         };
         if needs_fast_anim && !self.idle_dimmed {
-            self.next_idle_scroll_ms = Some(now + 33);
+            self.next_idle_scroll_ms = Some(now + 50);
         } else {
             self.next_idle_scroll_ms = next_wake;
         }
@@ -983,6 +1163,7 @@ impl Runtime {
     fn touch_down(&mut self, slot: u32, x: f64, y: f64) -> Result<()> {
         let now = self.now_ms();
         self.last_touchbar_activity_ms = now;
+        let was_asleep = self.idle_sleeping;
         if self.idle_sleeping || self.idle_dimmed {
             self.idle_sleeping = false;
             self.idle_dimmed = false;
@@ -1061,11 +1242,13 @@ impl Runtime {
         if let Some((scrub_slot, _, _)) = self.media_scrubbing.take() {
             self.contacts.remove(&scrub_slot);
             self.media_scrub_progress = None;
+            self.media_scrub_display_until_ms = None;
             let pending = PendingTouch {
                 slot: scrub_slot,
                 deadline_ms: now,
                 dark: true,
                 button: None,
+                idle_tap: None,
             };
             return self.start_swipe(pending, slot);
         }
@@ -1098,8 +1281,17 @@ impl Runtime {
             return Ok(());
         }
         if self.word_toast.is_some() {
-            self.word_toast = None;
-            self.render_idle_bar()?;
+            if !was_asleep
+                && self.current_selection.is_some()
+                && self
+                    .canvas
+                    .word_copy_button
+                    .is_some_and(|(l, r)| x >= f64::from(l) && x <= f64::from(r))
+            {
+                self.contacts.insert(slot, Contact::Cancelled);
+                return self.copy_selected_text();
+            }
+            self.dismiss_word_toast()?;
             return Ok(());
         }
         if !self.visible
@@ -1124,17 +1316,10 @@ impl Runtime {
         }
 
         if !self.visible && !self.suggestions_active && !self.color_picker_active {
-            if let Some((b_left, b_right)) = self.canvas.media_capsule_rect {
-                if x >= f64::from(b_left) && x <= f64::from(b_right) {
-                    self.media_scrubbing = Some((slot, x, false));
-                    self.contacts.insert(slot, Contact::MediaScrubbing);
-                    let bar_w = f64::from(b_right - b_left).max(1.0);
-                    let p = ((x - f64::from(b_left)) / bar_w).clamp(0.0, 1.0) as f32;
-                    self.media_scrub_progress = Some(p);
-                    self.media_scrub_display_until_ms = Some(now + 2000);
-                    self.render_idle_bar()?;
-                    return Ok(());
-                }
+            if should_grab_media_needle(x, self.canvas.media_capsule_rect, self.canvas.media_needle_x) {
+                self.media_scrubbing = Some((slot, x, false));
+                self.contacts.insert(slot, Contact::MediaScrubbing);
+                return Ok(());
             }
             for &(idx, b_left, b_right) in &self.canvas.status_workspace_buttons {
                 if x >= f64::from(b_left) && x <= f64::from(b_right) {
@@ -1192,11 +1377,9 @@ impl Runtime {
                             self.contacts.insert(slot, Contact::Cancelled);
                             return self.insert_emoji(idx, now);
                         }
-                        Action::Preview => {
-                            self.scrubbing = Some((slot, x, 0.0));
+                        Action::CopySelected => {
                             self.contacts.insert(slot, Contact::Cancelled);
-                            self.scrub_to_touch_x(x)?;
-                            return Ok(());
+                            return self.copy_selected_text();
                         }
                         _ => {}
                     }
@@ -1210,9 +1393,32 @@ impl Runtime {
         } else {
             button.filter(|&index| self.is_esc(index))
         };
-        let button = button.filter(|&index| {
-            !matches!(self.layout.buttons.get(index).map(|b| &b.action), Some(Action::Preview))
-        });
+        let idle_tap = if !was_asleep
+            && !self.visible
+            && !self.suggestions_active
+            && !self.color_picker_active
+            && self.config.idle_status_bar
+            && button.is_none()
+        {
+            if self
+                .canvas
+                .status_keyboard_button
+                .is_some_and(|(l, r)| x >= f64::from(l) && x <= f64::from(r))
+            {
+                Some((IdleWidgetTap::KeyboardLayout, x))
+            } else if self.current_selection.is_some()
+                && self
+                    .canvas
+                    .status_copy_button
+                    .is_some_and(|(l, r)| x >= f64::from(l) && x <= f64::from(r))
+            {
+                Some((IdleWidgetTap::CopySelected, x))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let window_ms = if (!self.visible && !self.suggestions_active) && self.config.idle_status_bar {
             self.config.idle_gesture_window_ms
         } else {
@@ -1223,6 +1429,7 @@ impl Runtime {
             deadline_ms: now + window_ms,
             dark: !self.visible && !self.suggestions_active,
             button,
+            idle_tap,
         });
         self.contacts.insert(slot, Contact::Pending);
         if let Some(index) = button {
@@ -1252,7 +1459,10 @@ impl Runtime {
         let clip_left = if self.physical_escape {
             0
         } else {
-            usize::from(self.layout.buttons[0].right) + 1
+            self.layout
+                .buttons
+                .first()
+                .map_or(0, |btn| usize::from(btn.right) + 1)
         };
         let media_frame = self.render_mode_frame(Mode::Media);
         let function_frame = self.render_mode_frame(Mode::Function);
@@ -1375,6 +1585,10 @@ impl Runtime {
             return Ok(());
         };
         self.pending = None;
+        if pending.idle_tap.is_some() {
+            self.contacts.insert(pending.slot, Contact::Cancelled);
+            return Ok(());
+        }
         if pending.dark && pending.button.is_some() {
             self.contacts.insert(pending.slot, Contact::DarkEsc);
             self.keyboard.press(Key::Esc)?;
@@ -1395,7 +1609,6 @@ impl Runtime {
                     forward: self.media_direction(index) == Some(true),
                     next_ms: touched + MEDIA_HOLD_MS,
                     seeking_since: None,
-                    player: None,
                 });
                 self.deadline_ms = Some(now + self.state.learned(self.state.mode).timeout_ms);
                 Ok(())
@@ -1418,170 +1631,16 @@ impl Runtime {
     }
 
     fn is_agy_active(&self) -> bool {
-        let Some(win) = &self.active_window else {
-            return false;
-        };
-        let app_id = win.app_id.as_deref().unwrap_or("").to_lowercase();
-        let title = win.title.to_lowercase();
-
-        if title.contains("agy")
-            || title.contains("antigravity")
-            || app_id.contains("agy")
-            || app_id.contains("antigravity")
-        {
-            return true;
-        }
-
-        if let Some(pid) = win.pid {
-            if let Ok(cmd) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
-                let cmd_lower = cmd.to_lowercase();
-                if cmd_lower.contains("agy") || cmd_lower.contains("antigravity") {
-                    return true;
-                }
-            }
-            if let Ok(entries) = std::fs::read_dir("/proc") {
-                for entry in entries.flatten() {
-                    if let Ok(file_name) = entry.file_name().into_string() {
-                        if let Ok(child_pid) = file_name.parse::<u32>() {
-                            if let Ok(status) = std::fs::read_to_string(format!("/proc/{child_pid}/stat")) {
-                                let parts: Vec<&str> = status.split_whitespace().collect();
-                                if parts.len() > 3 && parts[3] == pid.to_string() {
-                                    if let Ok(cmd) = std::fs::read_to_string(format!("/proc/{child_pid}/cmdline")) {
-                                        let cmd_lower = cmd.to_lowercase();
-                                        if cmd_lower.contains("agy") || cmd_lower.contains("antigravity") {
-                                            return true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        false
+        self.cached_is_agy
     }
 
     fn is_text_input_allowed(&self) -> bool {
-        if !self.config.predictive_typing && !self.config.clipboard_history {
-            return false;
-        }
-        let Some(win) = &self.active_window else {
-            return false;
-        };
-
-        if self.is_agy_active() {
-            return true;
-        }
-
-        let app_id = win.app_id.as_deref().unwrap_or("").to_lowercase();
-        let title = win.title.to_lowercase();
-
-        // 1. Never in terminal emulators
-        if app_id.contains("alacritty")
-            || app_id.contains("kitty")
-            || app_id.contains("foot")
-            || app_id.contains("wezterm")
-            || app_id.contains("terminal")
-            || app_id.contains("konsole")
-            || app_id.contains("xterm")
-            || app_id.contains("urxvt")
-            || app_id.contains("rxvt")
-            || app_id.contains("st")
-            || app_id.contains("terminology")
-            || app_id.contains("tilix")
-            || app_id.contains("terminator")
-            || app_id.contains("ghostty")
-        {
-            return false;
-        }
-
-        // 2. Never in TUI / CLI programs running in any window
-        let tui_tools = [
-            "btop", "htop", "top", "yazi", "ranger", "nvim", "neovim", "vim", "vi",
-            "nano", "emacs", "tmux", "screen", "lazygit", "lazydocker", "mc",
-            "midnight commander", "fzf", "ncdu", "gdu", "less", "man", "fish", "bash", "zsh"
-        ];
-        for tool in tui_tools {
-            if title == tool
-                || title.starts_with(&format!("{tool} "))
-                || title.starts_with(&format!("{tool} -"))
-                || title.ends_with(&format!(" - {tool}"))
-                || title.contains(&format!(" {tool} "))
-                || title.contains(&format!("({tool})"))
-                || title.contains(&format!("[{tool}]"))
-            {
-                return false;
-            }
-        }
-
-        // 3. Never in non-text media/utility apps
-        let non_text_apps = [
-            "pavucontrol", "mpv", "vlc", "imv", "swappy", "calculator", "galculator",
-            "kcalc", "gnome-calculator", "blueman", "nm-connection-editor", "piper"
-        ];
-        for app in non_text_apps {
-            if app_id.contains(app) {
-                return false;
-            }
-        }
-
-        true
+        self.cached_text_input_allowed
     }
 
     fn is_text_input_target_active(&self) -> bool {
-        if !self.is_text_input_allowed() {
-            return false;
-        }
-        if self.text_input_focused || self.is_agy_active() {
-            return true;
-        }
-        let Some(win) = &self.active_window else {
-            return false;
-        };
-        let app_id = win.app_id.as_deref().unwrap_or("").to_lowercase();
-        let title = win.title.to_lowercase();
-
-        // 1. Explicitly allow Telegram and all common messaging / notes / text editing apps
-        if app_id.contains("telegram")
-            || title.contains("telegram")
-            || app_id.contains("discord")
-            || app_id.contains("slack")
-            || app_id.contains("signal")
-            || app_id.contains("element")
-            || app_id.contains("viber")
-            || app_id.contains("skype")
-            || app_id.contains("whatsapp")
-            || app_id.contains("thunderbird")
-            || app_id.contains("obsidian")
-            || app_id.contains("notes")
-            || app_id.contains("gedit")
-            || app_id.contains("kate")
-            || app_id.contains("kwrite")
-            || app_id.contains("sublime")
-            || app_id.contains("libreoffice")
-            || app_id.contains("soffice")
-            || app_id.contains("writer")
-        {
-            return true;
-        }
-
-        // 2. For non-browser GUI applications, allow direct typing so word suggestions work reliably
-        let is_browser = app_id.contains("firefox")
-            || app_id.contains("chrome")
-            || app_id.contains("chromium")
-            || app_id.contains("brave")
-            || app_id.contains("zen")
-            || app_id.contains("epiphany")
-            || app_id.contains("edge")
-            || app_id.contains("vivaldi")
-            || app_id.contains("tor");
-        if !is_browser {
-            return true;
-        }
-
-        false
+        self.cached_text_input_allowed
+            && (self.text_input_focused || self.cached_is_agy || self.cached_text_input_direct_target)
     }
 
     fn active_window_changed(&mut self, win: Option<niri::ActiveWindow>) -> Result<()> {
@@ -1590,9 +1649,13 @@ impl Runtime {
             (None, None) => false,
             _ => true,
         };
+        let (is_agy, allowed, direct_target) = compute_window_flags(&self.config, win.as_ref());
+        self.cached_is_agy = is_agy;
+        self.cached_text_input_allowed = allowed;
+        self.cached_text_input_direct_target = direct_target;
         self.active_window = win;
-        self.workspace_windows = niri::query_windows();
         if window_changed {
+            self.repeat_key = None;
             self.text_input_focused = false;
             self.text_input_has_surrounding = false;
             self.suggestions_manually_dismissed = false;
@@ -1602,9 +1665,40 @@ impl Runtime {
             if self.suggestions_active {
                 self.dismiss_suggestions()?;
             }
+            self.clear_selection(self.now_ms())?;
         }
         if !self.is_text_input_allowed() {
             self.text_input_focused = false;
+        }
+        if self.config.idle_status_bar
+            && !self.visible
+            && !self.suggestions_active
+            && self.touch_id == TouchIdState::Idle
+            && !self.overlay_shown
+            && self.swipe.is_none()
+            && self.toast.is_none()
+            && !self.idle_sleeping
+            && self.current_track.is_none()
+        {
+            self.render_idle_bar()?;
+        }
+        Ok(())
+    }
+
+    fn windows_changed(&mut self, windows: Vec<niri::NiriWindowItem>) -> Result<()> {
+        if self.workspace_windows == windows {
+            return Ok(());
+        }
+        let prev_focused_id = self
+            .workspace_windows
+            .iter()
+            .find(|w| w.is_focused)
+            .map(|w| w.id);
+        let next_focused_id = windows.iter().find(|w| w.is_focused).map(|w| w.id);
+        self.workspace_windows = windows;
+        self.canvas.workspace_windows = self.workspace_windows.clone();
+        if prev_focused_id != next_focused_id {
+            self.clear_selection(self.now_ms())?;
         }
         if self.config.idle_status_bar
             && !self.visible
@@ -1629,7 +1723,7 @@ impl Runtime {
             self.dismiss_suggestions()?;
         }
         self.cached_workspace = ws;
-        self.workspace_windows = niri::query_windows();
+        self.clear_selection(self.now_ms())?;
         if self.config.idle_status_bar
             && !self.visible
             && !self.suggestions_active
@@ -1662,7 +1756,6 @@ impl Runtime {
             && self.swipe.is_none()
             && self.toast.is_none()
             && !self.idle_sleeping
-            && self.current_track.is_none()
         {
             self.render_idle_bar()?;
         }
@@ -1675,11 +1768,12 @@ impl Runtime {
             self.media_position_us = None;
             self.media_length_us = None;
             self.media_is_playing = false;
-            self.media_last_query_ms = 0;
             self.mpris.set_playback_active(false);
             self.toast = None;
-            self.overlay_shown = false;
-            if self.config.idle_status_bar && !self.visible {
+            if self.level_kind.is_none() && !self.activity_esc_shown {
+                self.overlay_shown = false;
+            }
+            if self.config.idle_status_bar && !self.visible && !self.overlay_shown {
                 self.render_idle_bar()?;
             }
             return Ok(());
@@ -1694,6 +1788,9 @@ impl Runtime {
         self.current_track = new_track_summary;
         self.media_length_us = track.length_us;
         self.media_is_playing = true;
+        if track_changed {
+            self.mpris.reset_cached_player();
+        }
         let now = self.now_ms();
         self.mpris.set_playback_active(true);
 
@@ -1701,7 +1798,6 @@ impl Runtime {
             return Ok(());
         }
 
-        self.media_last_query_ms = now;
         self.media_position_us = Some(0);
         self.media_position_sampled_at_ms = now;
 
@@ -1730,7 +1826,13 @@ impl Runtime {
             return self.track_frame(now);
         }
 
-        if self.config.idle_status_bar && !self.visible {
+        if self.config.idle_status_bar
+            && !self.visible
+            && !self.overlay_shown
+            && self.swipe.is_none()
+            && self.level_kind.is_none()
+            && self.word_toast.is_none()
+        {
             self.render_idle_bar()?;
         }
         Ok(())
@@ -1816,20 +1918,28 @@ impl Runtime {
             self.canvas.set_level(self.key_level);
             let esc_param = (!self.physical_escape).then_some((&self.layout, index));
             let clock_data = self.cached_clock.clone().unwrap_or_else(status::read_clock_data);
-            let battery = status::read_battery();
+            let battery = self.cached_battery;
             let vol_level = self.level_cache[cache_slot(LevelKind::Volume)];
             let brt_level = self.level_cache[cache_slot(LevelKind::Brightness)];
             let volume = vol_level.percent.map(|p| (p, vol_level.muted));
             let brightness = brt_level.percent.or(self.cached_brightness);
             let now = self.now_ms();
             let media_track = self.current_track.as_deref();
+            if self.media_scrubbing.is_none()
+                && self
+                    .media_scrub_display_until_ms
+                    .is_some_and(|until| now >= until)
+            {
+                self.media_scrub_display_until_ms = None;
+                self.media_scrub_progress = None;
+            }
             let media_progress = self.media_scrub_progress.or_else(|| self.current_media_progress(now));
             let active_window = self.active_window.as_ref();
-            let ram_percent = status::read_ram_percent();
-            let cpu_percent = status::read_cpu_percent();
+            let ram_percent = self.cached_ram;
+            let cpu_percent = self.cached_cpu;
             let shift = self.pixel_shift.get();
 
-            let cpu_temp = self.cached_cpu_temp.or_else(status::read_cpu_temp);
+            let cpu_temp = self.cached_cpu_temp;
             self.canvas.idle_status_bar(
                 esc_param,
                 true,
@@ -1846,6 +1956,7 @@ impl Runtime {
                 cpu_percent,
                 cpu_temp,
                 self.cached_keyboard_layout.as_deref(),
+                self.current_selection.is_some(),
                 shift,
                 now,
             );
@@ -1880,11 +1991,30 @@ impl Runtime {
             .map(|btn| (btn, 100));
 
         self.canvas.set_level(self.key_level);
-        let is_fast = self.canvas.word_definition(&toast.def, 100, now, toast.start_ms, esc);
+        let is_fast = self.canvas.word_definition(
+            &toast.def,
+            100,
+            now,
+            toast.start_ms,
+            esc,
+            self.current_selection.is_some(),
+        );
         if let Some(t) = &mut self.word_toast {
             t.is_fast = is_fast;
+            t.next_frame_ms = now + 40;
         }
         self.display.present(&self.canvas.pixels, self.canvas.width, self.canvas.height)
+    }
+
+    fn dismiss_word_toast(&mut self) -> Result<()> {
+        self.word_toast = None;
+        if self.visible || self.suggestions_active || self.color_picker_active {
+            self.present_keys()
+        } else if self.config.idle_status_bar {
+            self.render_idle_bar()
+        } else {
+            self.go_dark(false)
+        }
     }
 
     fn on_word_definition(&mut self, def: lookup::WordDefinition, now: u64) -> Result<()> {
@@ -1895,10 +2025,53 @@ impl Runtime {
             def,
             start_ms: now,
             expire_ms: now + self.config.word_lookup_timeout_sec * 1000,
+            next_frame_ms: now + 40,
             is_fast: false,
         });
         self.backlight.set(self.config.active_brightness)?;
         self.render_word_toast(now)
+    }
+
+    fn copy_selected_text(&mut self) -> Result<()> {
+        let Some(text) = self.current_selection.clone() else {
+            return Ok(());
+        };
+        let _ = self.async_cmd_tx.send(AsyncUiCmd::CopyText { text });
+        self.haptic.key_press();
+        self.haptic.key_release();
+        let now = self.now_ms();
+        self.clear_selection(now)
+    }
+
+    fn clear_selection(&mut self, now: u64) -> Result<()> {
+        self.on_selection_changed(None, now)
+    }
+
+    fn on_selection_changed(&mut self, selection: Option<String>, now: u64) -> Result<()> {
+        if self.current_selection == selection {
+            return Ok(());
+        }
+        self.current_selection = selection;
+        if self.word_toast.is_some() {
+            return self.render_word_toast(now);
+        }
+        if self.suggestions_active && !self.emoji_strip_active && !self.color_picker_active {
+            return self.present_keys();
+        }
+        if !self.visible
+            && !self.suggestions_active
+            && !self.color_picker_active
+            && self.touch_id == TouchIdState::Idle
+            && self.swipe.is_none()
+            && self.level_kind.is_none()
+            && self.toast.is_none()
+            && self.overlay_hide_ms.is_none()
+            && self.config.idle_status_bar
+            && !self.idle_sleeping
+        {
+            return self.render_idle_bar();
+        }
+        Ok(())
     }
 
     fn begin_level(&mut self, kind: LevelKind) -> Result<()> {
@@ -1910,9 +2083,15 @@ impl Runtime {
         self.escape_opacity = 0.0;
         self.level_fade_start_ms = None;
         self.level_frame_ms = None;
+        self.level_pending_steps = 0;
+        self.level_haptic_accum = 0;
+        self.level_last_step_ms = 0;
         self.level = self.level_cache[cache_slot(kind)];
         self.level_stepped = false;
         self.level_stop_felt = false;
+        self.level_haptic_accum = 0;
+        self.level_pending_steps = 0;
+        self.level_last_present_ms = 0;
         self.level_reader.request(kind);
         self.level_fingers = self.swipe_span();
         self.update_level_side(self.now_ms(), true);
@@ -1957,17 +2136,26 @@ impl Runtime {
 
     /// Draws the level feedback if anything changed since the last frame.
     fn flush_level(&mut self) -> Result<()> {
-        if !std::mem::take(&mut self.level_dirty) {
+        if !self.level_dirty {
             return Ok(());
         }
         let Some(kind) = self.level_kind.filter(|_| !self.visible) else {
+            self.level_dirty = false;
             return Ok(());
         };
         let now = self.now_ms();
+        // Throttle level overlay USB presentations to ~30 FPS once shown so
+        // 100 Hz touch digitizer bursts never saturate BridgeOS t2bdrm.
+        if self.overlay_shown && now.saturating_sub(self.level_last_present_ms) < LEVEL_FRAME_MS {
+            self.level_frame_ms = Some(self.level_last_present_ms + LEVEL_FRAME_MS);
+            return Ok(());
+        }
+        self.level_dirty = false;
+        self.level_last_present_ms = now;
         self.advance_level_side(now);
         let right = self.level_right * self.level_right * (3.0 - 2.0 * self.level_right);
         let opacity = self.level_fade_start_ms.map_or(100, |start| {
-            let elapsed = self.now_ms().saturating_sub(start).min(LEVEL_FADE_MS);
+            let elapsed = now.saturating_sub(start).min(LEVEL_FADE_MS);
             let opacity = 1.0 - elapsed as f32 / LEVEL_FADE_MS as f32;
             (opacity * opacity * (3.0 - 2.0 * opacity) * 100.0).round() as u32
         });
@@ -2000,6 +2188,9 @@ impl Runtime {
         self.level_poll_ms = None;
         self.level_fade_start_ms = None;
         self.level_frame_ms = None;
+        self.level_pending_steps = 0;
+        self.level_haptic_accum = 0;
+        self.level_last_step_ms = 0;
         self.activity_esc_shown = false;
         self.escape_fade = None;
         self.escape_opacity = 0.0;
@@ -2044,6 +2235,14 @@ impl Runtime {
             if self.level_kind != Some(kind) || level == self.level {
                 continue;
             }
+            // While actively dragging a 2/3-finger swipe (once moved) or while
+            // the release commit is still in-flight, keep the preview value
+            // instead of snapping backwards to stale background reads.
+            if (self.swipe.is_some() && self.level_stepped)
+                || self.level_reader.has_pending_adjust()
+            {
+                continue;
+            }
             self.level = level;
             self.level_dirty = true;
             // Reaching a stop is only known once the desktop has applied
@@ -2054,17 +2253,25 @@ impl Runtime {
                 self.level_stop_felt = true;
                 self.haptic.firm();
             }
-            // Keep a lingering overlay alive until the value has settled.
-            self.overlay_hide_ms = self
-                .overlay_hide_ms
-                .map(|deadline| deadline.max(now + LEVEL_POLL_MS));
+            // Keep a lingering overlay alive until the value has settled,
+            // without interrupting an already-started fade-out.
+            if self.level_fade_start_ms.is_none() {
+                self.overlay_hide_ms = self
+                    .overlay_hide_ms
+                    .map(|deadline| deadline.max(now + LEVEL_POLL_MS));
+            }
         }
         if dirty_bar
             && !self.visible
+            && !self.suggestions_active
+            && !self.color_picker_active
             && self.config.idle_status_bar
             && !self.idle_sleeping
             && self.swipe.is_none()
+            && self.level_kind.is_none()
+            && !self.overlay_shown
             && self.toast.is_none()
+            && self.word_toast.is_none()
             && self.touch_id == TouchIdState::Idle
         {
             let _ = self.render_idle_bar();
@@ -2114,47 +2321,56 @@ impl Runtime {
         Ok(())
     }
 
-    fn on_keyboard_or_trackpad_activity(&mut self, now: u64) -> Result<()> {
-        self.last_activity_ms = now;
-        self.last_touchbar_activity_ms = now;
-
-        if self.config.activity_backlight {
-            self.activity_deadline_ms = Some(now + self.config.activity_timeout_ms);
-            let fading_out = self
+    fn restore_activity_backlight(&mut self, now: u64) {
+        if !self.config.activity_backlight {
+            return;
+        }
+        self.activity_deadline_ms = Some(now + self.config.activity_timeout_ms);
+        let fading_out = self
+            .backlight_fade
+            .as_ref()
+            .is_some_and(|fade| fade.to == 0);
+        if !(self.activity_dimmed || fading_out) {
+            return;
+        }
+        let brightness = match self.activity_restore_brightness {
+            Some(brightness) if brightness > 0 => Some(brightness),
+            _ if self.activity_max_failed => None,
+            _ => match self
+                .activity_max_brightness
+                .map(Ok)
+                .unwrap_or_else(kbdlight::maximum_brightness)
+            {
+                Ok(brightness) if brightness > 0 => {
+                    self.activity_max_brightness = Some(brightness);
+                    Some(brightness)
+                }
+                Ok(_) => {
+                    self.activity_max_failed = true;
+                    None
+                }
+                Err(error) => {
+                    eprintln!("t2-touchbar-ultra: read maximum keyboard brightness: {error:#}");
+                    self.activity_max_failed = true;
+                    None
+                }
+            },
+        };
+        if let Some(brightness) = brightness {
+            let already_fading_in = self
                 .backlight_fade
                 .as_ref()
-                .is_some_and(|fade| fade.to == 0);
-            if self.activity_dimmed || fading_out {
-                let brightness = match self.activity_restore_brightness {
-                    Some(brightness) if brightness > 0 => Some(brightness),
-                    _ => match self
-                        .activity_max_brightness
-                        .map(Ok)
-                        .unwrap_or_else(kbdlight::maximum_brightness)
-                    {
-                        Ok(brightness) if brightness > 0 => {
-                            self.activity_max_brightness = Some(brightness);
-                            Some(brightness)
-                        }
-                        Ok(_) => None,
-                        Err(error) => {
-                            eprintln!("t2-touchbar-ultra: read maximum keyboard brightness: {error:#}");
-                            None
-                        }
-                    },
-                };
-                if let Some(brightness) = brightness {
-                    let already_fading_in = self
-                        .backlight_fade
-                        .as_ref()
-                        .is_some_and(|fade| fade.to == brightness && brightness > 0);
-                    if !already_fading_in {
-                        let current = self.activity_current_brightness.unwrap_or(0);
-                        self.start_backlight_fade(now, current, brightness);
-                    }
-                }
+                .is_some_and(|fade| fade.to == brightness && brightness > 0);
+            if !already_fading_in {
+                let current = self.activity_current_brightness.unwrap_or(0);
+                self.start_backlight_fade(now, current, brightness);
             }
         }
+    }
+
+    fn on_keyboard_or_trackpad_activity(&mut self, now: u64) -> Result<()> {
+        self.last_touchbar_activity_ms = now;
+        self.restore_activity_backlight(now);
 
         if self.touch_id != TouchIdState::Idle {
             return Ok(());
@@ -2166,7 +2382,7 @@ impl Runtime {
             return Ok(());
         }
 
-        // Requirement 3: Immediately switch to the idle info panel from any state
+        // Immediately switch to the idle info panel from any state
         // (sleeping, dimmed, button rows visible, overlay shown, or during mode swipe/fade).
         if self.idle_sleeping
             || self.idle_dimmed
@@ -2184,7 +2400,6 @@ impl Runtime {
     }
 
     fn user_activity(&mut self, now: u64, show_esc: bool) -> Result<()> {
-        self.last_activity_ms = now;
         self.last_touchbar_activity_ms = now;
         if self.idle_sleeping {
             self.idle_sleeping = false;
@@ -2195,41 +2410,7 @@ impl Runtime {
         if !self.config.activity_backlight {
             return Ok(());
         }
-        self.activity_deadline_ms = Some(now + self.config.activity_timeout_ms);
-        let fading_out = self
-            .backlight_fade
-            .as_ref()
-            .is_some_and(|fade| fade.to == 0);
-        if self.activity_dimmed || fading_out {
-            let brightness = match self.activity_restore_brightness {
-                Some(brightness) if brightness > 0 => Some(brightness),
-                _ => match self
-                    .activity_max_brightness
-                    .map(Ok)
-                    .unwrap_or_else(kbdlight::maximum_brightness)
-                {
-                    Ok(brightness) if brightness > 0 => {
-                        self.activity_max_brightness = Some(brightness);
-                        Some(brightness)
-                    }
-                    Ok(_) => None,
-                    Err(error) => {
-                        eprintln!("t2-touchbar-ultra: read maximum keyboard brightness: {error:#}");
-                        None
-                    }
-                },
-            };
-            if let Some(brightness) = brightness {
-                let already_fading_in = self
-                    .backlight_fade
-                    .as_ref()
-                    .is_some_and(|fade| fade.to == brightness && brightness > 0);
-                if !already_fading_in {
-                    let current = self.activity_current_brightness.unwrap_or(0);
-                    self.start_backlight_fade(now, current, brightness);
-                }
-            }
-        }
+        self.restore_activity_backlight(now);
         if self.visible {
             if !self.config.idle_status_bar {
                 self.deadline_ms = Some(now + self.state.learned(self.state.mode).timeout_ms);
@@ -2263,6 +2444,9 @@ impl Runtime {
         self.overlay_hide_ms = None;
         self.level_fade_start_ms = None;
         self.level_frame_ms = None;
+        self.level_pending_steps = 0;
+        self.level_haptic_accum = 0;
+        self.level_last_step_ms = 0;
         self.refresh_key_level();
         self.activity_esc_shown = true;
         self.start_escape_fade(self.now_ms(), self.escape_opacity, 1.0);
@@ -2366,14 +2550,8 @@ impl Runtime {
         let target = fade.to;
         fade.next_ms = now + ACTIVITY_FRAME_MS;
         if self.activity_current_brightness != Some(value) {
-            match kbdlight::set_brightness(value) {
-                Ok(()) => self.activity_current_brightness = Some(value),
-                Err(error) => {
-                    eprintln!("t2-touchbar-ultra: fade keyboard backlight: {error:#}");
-                    self.backlight_fade = None;
-                    return;
-                }
-            }
+            kbdlight::set_brightness_async(value);
+            self.activity_current_brightness = Some(value);
         }
         if elapsed >= ACTIVITY_FADE_MS {
             self.activity_current_brightness = Some(target);
@@ -2429,7 +2607,7 @@ impl Runtime {
 
     /// `Some(true)` for next, `Some(false)` for previous.
     fn media_direction(&self, index: usize) -> Option<bool> {
-        match self.layout.buttons[index].action {
+        match self.layout.buttons.get(index)?.action {
             Action::Key(Key::NextSong) => Some(true),
             Action::Key(Key::PreviousSong) => Some(false),
             _ => None,
@@ -2444,7 +2622,6 @@ impl Runtime {
             Some(since) => since,
             None => {
                 // The hold turned into seeking: no track skip on release.
-                hold.player = self.mpris.active_player();
                 self.haptic.click();
                 if self
                     .learner
@@ -2455,16 +2632,14 @@ impl Runtime {
                 *hold.seeking_since.insert(now)
             }
         };
-        let step = if now - since >= SEEK_FAST_AFTER_MS {
+        let step = if now.saturating_sub(since) >= SEEK_FAST_AFTER_MS {
             SEEK_FAST_STEP
         } else {
             SEEK_STEP
         };
-        let seeked = hold
-            .player
-            .as_deref()
-            .is_some_and(|player| self.mpris.seek(player, step, hold.forward).is_ok());
-        if !seeked {
+        if self.current_track.is_some() {
+            self.mpris.seek_async(step, hold.forward);
+        } else {
             // No MPRIS player: leave it to whoever handles the seek keys.
             let key = if hold.forward {
                 Key::FastForward
@@ -2476,13 +2651,15 @@ impl Runtime {
         }
         hold.next_ms = now + SEEK_INTERVAL_MS;
         self.deadline_ms = Some(now + self.state.learned(self.state.mode).timeout_ms);
-        self.media_last_query_ms = 0;
         self.media_hold = Some(hold);
         Ok(())
     }
 
     fn is_esc(&self, index: usize) -> bool {
-        self.layout.buttons[index].action == Action::Key(Key::Esc)
+        self.layout
+            .buttons
+            .get(index)
+            .is_some_and(|b| b.action == Action::Key(Key::Esc))
     }
 
     fn open_color_picker(&mut self, _now: u64) -> Result<()> {
@@ -2512,30 +2689,32 @@ impl Runtime {
         }
     }
 
+    fn insert_input_str(&mut self, s: &str) {
+        const MAX_INPUT_CHARS: usize = 2048;
+        self.cursor_pos = self.cursor_pos.min(self.input_chars.len());
+        let incoming: Vec<char> = s.chars().take(512).collect();
+        let added = incoming.len();
+        self.input_chars
+            .splice(self.cursor_pos..self.cursor_pos, incoming);
+        self.cursor_pos += added;
+        if self.input_chars.len() > MAX_INPUT_CHARS {
+            let excess = self.input_chars.len() - MAX_INPUT_CHARS;
+            self.input_chars.drain(..excess);
+            self.cursor_pos = self.cursor_pos.saturating_sub(excess);
+        }
+    }
+
     fn copy_selected_color(&mut self, now: u64) -> Result<()> {
         let (r, g, b) = renderer::hsv_to_rgb(self.color_hue, 1.0, 1.0);
         let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
 
-        // Copy to system clipboard
-        let _ = std::process::Command::new("wl-copy").arg(&hex).status();
+        let _ = self.async_cmd_tx.send(AsyncUiCmd::CopyAndType {
+            text: hex.clone(),
+            copy_to_clipboard: true,
+            restore_clipboard: false,
+        });
 
-        // Immediately insert text into the focused window like emojis (via wtype)
-        let typed = std::process::Command::new("wtype")
-            .arg(&hex)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-
-        if !typed {
-            if self.keyboard.paste_clipboard().is_err() {
-                let _ = self.keyboard.paste_ctrl_v();
-            }
-        }
-
-        for ch in hex.chars() {
-            self.input_chars.insert(self.cursor_pos, ch);
-            self.cursor_pos += 1;
-        }
+        self.insert_input_str(&hex);
 
         self.color_copied = true;
         self.color_copied_deadline = Some(now + 2000);
@@ -2557,48 +2736,13 @@ impl Runtime {
             return Ok(());
         };
 
-        // Try direct typing with wtype first (does not touch clipboard, avoids polluting Noctalia history)
-        let typed = std::process::Command::new("wtype")
-            .arg(emoji_str)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let _ = self.async_cmd_tx.send(AsyncUiCmd::CopyAndType {
+            text: emoji_str.to_owned(),
+            copy_to_clipboard: false,
+            restore_clipboard: true,
+        });
 
-        if !typed {
-            let prev_clip = std::process::Command::new("wl-paste")
-                .arg("--no-newline")
-                .output()
-                .ok()
-                .and_then(|out| if out.status.success() && !out.stdout.is_empty() { Some(out.stdout) } else { None });
-
-            let _ = std::process::Command::new("wl-copy").arg(emoji_str).status();
-            if self.keyboard.paste_clipboard().is_err() {
-                let _ = self.keyboard.paste_ctrl_v();
-            }
-
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                if let Some(prev) = prev_clip {
-                    use std::io::Write;
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .stdin(std::process::Stdio::piped())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            let _ = stdin.write_all(&prev);
-                        }
-                        let _ = child.wait();
-                        return;
-                    }
-                }
-                let _ = std::process::Command::new("wl-copy").arg("-c").status();
-            });
-        }
-
-        for ch in emoji_str.chars() {
-            self.input_chars.insert(self.cursor_pos, ch);
-            self.cursor_pos += 1;
-        }
+        self.insert_input_str(emoji_str);
         self.haptic.suggestion_tap();
 
         self.refresh_suggestions_from_context()
@@ -2607,36 +2751,48 @@ impl Runtime {
     fn insert_punctuation(&mut self, ch: char, _now: u64) -> Result<()> {
         let layout = self.current_layout_code();
         self.keyboard.type_char(ch, layout)?;
-        self.input_chars.insert(self.cursor_pos, ch);
-        self.cursor_pos += 1;
+        let mut buf = [0u8; 4];
+        self.insert_input_str(ch.encode_utf8(&mut buf));
         self.haptic.suggestion_tap();
         self.refresh_suggestions_from_context()
     }
 
-    fn scrub_media_to(&mut self, x: f64, with_haptic: bool) -> Result<()> {
+    fn preview_media_scrub_to(&mut self, x: f64) -> Result<()> {
         let Some((b_left, b_right)) = self.canvas.media_capsule_rect else {
             return Ok(());
         };
         let bar_w = f64::from(b_right - b_left).max(1.0);
         let p = ((x - f64::from(b_left)) / bar_w).clamp(0.0, 1.0) as f32;
         self.media_scrub_progress = Some(p);
-        if let Some(total_us) = self.media_length_us {
-            let target_us = (p as f64 * total_us as f64) as u64;
-            let _ = self.mpris.set_position_micros(target_us);
-            if with_haptic {
-                self.haptic.suggestion_tap();
-            }
-        }
         self.render_idle_bar()
+    }
+
+    fn commit_media_scrub(&mut self, now: u64) -> Result<()> {
+        if let Some(p) = self.media_scrub_progress {
+            if let Some(total_us) = self.media_length_us.filter(|&len| len > 0) {
+                let target_us = ((p as f64) * (total_us as f64)).round() as u64;
+                let _ = self.mpris.set_position_micros(target_us);
+                self.media_position_us = Some(target_us);
+                self.media_position_sampled_at_ms = now;
+            }
+            self.media_scrub_display_until_ms = Some(now + 1200);
+            self.haptic.suggestion_tap();
+        }
+        if !self.visible && !self.suggestions_active {
+            self.render_idle_bar()?;
+        }
+        Ok(())
     }
 
     fn press_button(&mut self, index: usize, now: u64) -> Result<()> {
         if self.word_toast.is_some() {
-            self.word_toast = None;
-            self.render_idle_bar()?;
+            self.dismiss_word_toast()?;
             return Ok(());
         }
-        match self.layout.buttons[index].action {
+        let Some(action) = self.layout.buttons.get(index).map(|b| b.action) else {
+            return Ok(());
+        };
+        match action {
             Action::Key(key) => {
                 if key == Key::BrightnessDown {
                     self.level_reader.adjust(LevelKind::Brightness, -5);
@@ -2668,20 +2824,20 @@ impl Runtime {
             }
             // Personal keys act once per tap. Holding repeats nothing.
             Action::Custom(custom) => match self.custom_keys.get(custom).map(|key| &key.action) {
-                Some(CustomAction::Send(keys)) => self.keyboard.tap_combination(&keys)?,
+                Some(CustomAction::Send(keys)) => self.keyboard.tap_combination(keys)?,
                 Some(CustomAction::Run(command)) => {
                     if command == "builtin:colorpicker" || command == "internal:colorpicker" {
                         return self.open_color_picker(now);
                     } else if command == "builtin:windows" || command == "internal:windows" {
                         return Ok(());
                     } else {
-                        CustomKey::run(&command);
+                        CustomKey::run(command);
                     }
                 }
                 None => {}
             },
-            Action::Preview => {
-                return Ok(());
+            Action::CopySelected => {
+                return self.copy_selected_text();
             }
             Action::Suggestion(sug_idx) => {
                 return self.apply_suggestion(sug_idx, now);
@@ -2721,43 +2877,9 @@ impl Runtime {
             Action::Clipboard(idx) => {
                 let items = self.clipboard_manager.items();
                 if let Some(text) = items.get(idx) {
-                    let text = text.clone();
                     self.haptic.suggestion_tap();
-                    let prev_clip = std::process::Command::new("wl-paste")
-                        .args(["-t", "text", "-n"])
-                        .output()
-                        .ok()
-                        .map(|o| o.stdout);
-
-                    if let Ok(mut child) = std::process::Command::new("wl-copy")
-                        .stdin(std::process::Stdio::piped())
-                        .spawn()
-                    {
-                        if let Some(mut stdin) = child.stdin.take() {
-                            use std::io::Write;
-                            let _ = stdin.write_all(text.as_bytes());
-                        }
-                        let _ = child.wait();
-                    }
-
-                    let _ = std::process::Command::new("wtype")
-                        .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
-                        .status();
-
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        if let Some(prev) = prev_clip {
-                            use std::io::Write;
-                            if let Ok(mut child) = std::process::Command::new("wl-copy")
-                                .stdin(std::process::Stdio::piped())
-                                .spawn()
-                            {
-                                if let Some(mut stdin) = child.stdin.take() {
-                                    let _ = stdin.write_all(&prev);
-                                }
-                                let _ = child.wait();
-                            }
-                        }
+                    let _ = self.async_cmd_tx.send(AsyncUiCmd::PasteFromClipboardHistory {
+                        text: text.clone(),
                     });
                 }
                 return Ok(());
@@ -2791,11 +2913,23 @@ impl Runtime {
         } else {
             Vec::new()
         };
+        let pending_online = self.config.predictive_typing
+            && self.predictor.is_pending(prefix, prev, layout);
+
+        if nexts.is_empty() && pending_online {
+            // Wait quietly for the online response without flickering an empty strip.
+            if self.suggestions_active && !self.suggestions.is_empty() {
+                self.present_keys()?;
+            }
+            return Ok(());
+        }
+
         self.suggestions = nexts;
         if self.suggestions.is_empty() && !self.emoji_strip_active && self.suggestions_active {
             if ctx.current_prefix.is_empty()
                 && self.is_text_input_target_active()
                 && self.config.clipboard_history
+                && !self.clipboard_manager.items().is_empty()
             {
                 if self.clipboard_expire_ms.is_none() {
                     let now = self.now_ms();
@@ -2813,6 +2947,40 @@ impl Runtime {
         }
         if self.suggestions_active {
             self.present_keys()?;
+        }
+        Ok(())
+    }
+
+    fn on_predict_responses_ready(&mut self) -> Result<()> {
+        if !self.config.predictive_typing
+            || self.suggestions_manually_dismissed
+            || self.color_picker_active
+            || self.touch_id != TouchIdState::Idle
+            || !self.is_text_input_target_active()
+        {
+            return Ok(());
+        }
+        let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
+        if !self.next_word_mode && ctx.current_prefix.chars().count() < 3 {
+            return Ok(());
+        }
+        let layout = self.current_layout_code();
+        let (prefix, prev) = if self.next_word_mode {
+            ("", self.last_applied_word.as_deref())
+        } else {
+            (ctx.current_prefix.as_str(), ctx.previous_word.as_deref())
+        };
+        let nexts = self.predictor.suggest(prefix, prev, layout);
+        if !nexts.is_empty() {
+            self.suggestions = nexts;
+            self.clipboard_expire_ms = None;
+            if !self.suggestions_active {
+                self.suggestions_active = true;
+                self.backlight.set(self.config.active_brightness)?;
+            }
+            self.present_keys()?;
+        } else if self.suggestions_active && !self.emoji_strip_active {
+            self.refresh_suggestions_from_context()?;
         }
         Ok(())
     }
@@ -2892,55 +3060,30 @@ impl Runtime {
     }
 
     fn paste_clipboard(&mut self) -> Result<()> {
-        if let Ok(output) = std::process::Command::new("wl-paste")
-            .arg("-n")
-            .output()
-        {
-            if output.status.success() {
-                let pasted = String::from_utf8_lossy(&output.stdout);
-                let clean_pasted: String = pasted.chars().filter(|&c| c != '\r').collect();
-                if !clean_pasted.is_empty() {
-                    let mut count = 0;
-                    for ch in clean_pasted.chars() {
-                        self.input_chars.insert(self.cursor_pos + count, ch);
-                        count += 1;
-                    }
-                    self.cursor_pos += count;
-                    self.suggestions_active = true;
-                    self.backlight.set(self.config.active_brightness)?;
-                    self.refresh_suggestions_from_context()?;
-                }
+        // Use the most recent entry from the event-driven ClipboardManager (0ms, no main-thread wl-paste).
+        if let Some(pasted) = self.clipboard_manager.items().into_iter().next() {
+            let clean_pasted: String = pasted.chars().filter(|&c| c != '\r').take(512).collect();
+            if !clean_pasted.is_empty() {
+                self.insert_input_str(&clean_pasted);
+                self.refresh_suggestions_from_context()?;
             }
         }
         Ok(())
     }
 
-    fn on_pointer_click(&mut self) -> Result<()> {
+    fn on_pointer_click(&mut self, button: u32) -> Result<()> {
         let now = self.now_ms();
         self.on_keyboard_or_trackpad_activity(now)?;
+        if button == 0x110 {
+            self.clear_selection(now)?;
+        }
         if !self.is_text_input_allowed() {
             return Ok(());
         }
         self.next_word_mode = false;
         self.last_applied_word = None;
         if self.suggestions_active {
-            // Check primary clipboard for clicked/selected word
-            if let Ok(output) = std::process::Command::new("wl-paste")
-                .args(["--primary", "-n"])
-                .output()
-            {
-                if output.status.success() {
-                    let sel = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !sel.is_empty() && sel.chars().all(|c| is_word_char(c) || c.is_alphanumeric()) {
-                        self.input_chars = sel.chars().collect();
-                        self.cursor_pos = self.input_chars.len();
-                        self.refresh_suggestions_from_context()?;
-                        return Ok(());
-                    }
-                }
-            }
-            // On a caret relocation click without selection, reset the pending typing token
-            // so subsequent typing begins fresh at the new position instead of sticking to the old word.
+            // Reset pending typing token without blocking the main thread on wl-paste.
             self.input_chars.clear();
             self.cursor_pos = 0;
             self.text_input_has_surrounding = false;
@@ -2949,66 +3092,14 @@ impl Runtime {
         Ok(())
     }
 
-    fn scrub_to_touch_x(&mut self, x: f64) -> Result<()> {
-        let Some(btn) = self.layout.buttons.iter().find(|b| matches!(b.action, Action::Preview)) else {
-            return Ok(());
-        };
-        let n = self.input_chars.len();
-        if n == 0 {
-            return Ok(());
-        }
-
-        let pad = 14.0;
-        let left = btn.left as f64 + pad;
-        let right = btn.right as f64 - pad;
-        if right <= left {
-            return Ok(());
-        }
-
-        let clamped_x = x.clamp(left, right);
-        let ratio = (clamped_x - left) / (right - left);
-
-        let visible_count = 25.min(n);
-        let target_pos = if n <= visible_count {
-            (ratio * n as f64).round() as usize
-        } else if ratio <= 0.05 {
-            0
-        } else if ratio >= 0.95 {
-            n
-        } else {
-            let start = self.cursor_pos.saturating_sub(visible_count / 2);
-            let end = (start + visible_count).min(n);
-            let adjusted_start = end.saturating_sub(visible_count);
-            (adjusted_start as f64 + ratio * visible_count as f64).round() as usize
-        };
-        let target_pos = target_pos.min(n);
-
-        if target_pos != self.cursor_pos {
-            let diff = target_pos as isize - self.cursor_pos as isize;
-            if diff < 0 {
-                for _ in 0..diff.abs() {
-                    let _ = self.keyboard.tap_key(Key::Left);
-                }
-            } else {
-                for _ in 0..diff {
-                    let _ = self.keyboard.tap_key(Key::Right);
-                }
-            }
-            self.cursor_pos = target_pos;
-            self.haptic.suggestion_tap();
-            self.refresh_suggestions_from_context()?;
-        }
-        Ok(())
-    }
-
     fn keyboard_haptic_event(&mut self, key_code: u32, pressed: bool) {
-        let state_changed = if pressed {
-            self.pressed_physical_keys.insert(key_code)
+        if pressed {
+            if !self.pressed_physical_keys.contains(&key_code) {
+                self.pressed_physical_keys.push(key_code);
+                self.haptic.keyboard_key(key_code);
+            }
         } else {
-            self.pressed_physical_keys.remove(&key_code)
-        };
-        if state_changed {
-            self.haptic.keyboard_key(key_code, pressed);
+            self.pressed_physical_keys.retain(|&c| c != key_code);
         }
     }
 
@@ -3022,10 +3113,6 @@ impl Runtime {
             return Ok(());
         };
 
-        if key == Key::Space {
-            self.space_down = pressed;
-        }
-
         if !pressed {
             if self.repeat_key.as_ref().map(|(code, _)| *code) == Some(key_code) {
                 self.repeat_key = None;
@@ -3033,12 +3120,34 @@ impl Runtime {
             return Ok(());
         }
 
+        let has_ctrl = self.active_modifiers.contains(&(Key::LeftCtrl as u32))
+            || self.active_modifiers.contains(&(Key::RightCtrl as u32));
+        let has_alt = self.active_modifiers.contains(&(Key::LeftAlt as u32))
+            || self.active_modifiers.contains(&(Key::RightAlt as u32));
+        let has_meta = self.active_modifiers.contains(&(Key::LeftMeta as u32))
+            || self.active_modifiers.contains(&(Key::RightMeta as u32));
+        let has_shift = self.active_modifiers.contains(&(Key::LeftShift as u32))
+            || self.active_modifiers.contains(&(Key::RightShift as u32));
+        if key_clears_selection(key, has_ctrl, has_alt, has_meta, has_shift) {
+            self.clear_selection(now)?;
+        }
+
         if !self.is_text_input_allowed() {
             return Ok(());
         }
 
-        // Set up autorepeat for repeating keys (niri repeat delay: 600ms)
-        self.repeat_key = Some((key_code, now + 600));
+        let has_cmd_mod = self.active_modifiers.contains(&(Key::LeftCtrl as u32))
+            || self.active_modifiers.contains(&(Key::RightCtrl as u32))
+            || self.active_modifiers.contains(&(Key::LeftAlt as u32))
+            || self.active_modifiers.contains(&(Key::RightAlt as u32))
+            || self.active_modifiers.contains(&(Key::LeftMeta as u32))
+            || self.active_modifiers.contains(&(Key::RightMeta as u32));
+        if !has_cmd_mod && key != Key::Insert {
+            // Set up autorepeat for normal typing/editing keys (niri repeat delay: 600ms)
+            self.repeat_key = Some((key_code, now + 600));
+        } else {
+            self.repeat_key = None;
+        }
         self.execute_key_action(key, key_code)
     }
 
@@ -3182,8 +3291,7 @@ impl Runtime {
                     return Ok(());
                 }
                 self.suggestions_manually_dismissed = false;
-                self.input_chars.insert(self.cursor_pos, ' ');
-                self.cursor_pos += 1;
+                self.insert_input_str(" ");
                 if self.suggestions_active {
                     self.next_word_mode = false;
                     self.refresh_suggestions_from_context()?;
@@ -3212,13 +3320,16 @@ impl Runtime {
                     self.suggestions_manually_dismissed = false;
                     self.next_word_mode = false;
                     self.last_applied_word = None;
-                    self.input_chars.insert(self.cursor_pos, ch);
-                    self.cursor_pos += 1;
+                    let mut buf = [0u8; 4];
+                    self.insert_input_str(ch.encode_utf8(&mut buf));
                     let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
                     if ctx.current_prefix.chars().count() >= 3 {
-                        self.suggestions_active = true;
-                        self.backlight.set(self.config.active_brightness)?;
                         self.refresh_suggestions_from_context()?;
+                        if !self.suggestions.is_empty() && !self.suggestions_active {
+                            self.suggestions_active = true;
+                            self.backlight.set(self.config.active_brightness)?;
+                            self.present_keys()?;
+                        }
                     } else if self.suggestions_active {
                         self.dismiss_suggestions()?;
                     }
@@ -3234,26 +3345,19 @@ impl Runtime {
         self.resolve_pending(now)?;
         self.positions.insert(slot, x);
 
-        if let Some((scrub_slot, _, _)) = self.scrubbing {
-            if scrub_slot == slot {
-                self.scrub_to_touch_x(x)?;
-                return Ok(());
-            }
-        }
         if let Some((scrub_slot, start_x, ref mut dragged)) = self.media_scrubbing {
             if scrub_slot == slot {
-                if (x - start_x).abs() >= 3.0 {
+                if !*dragged && (x - start_x).abs() >= MEDIA_SCRUB_DRAG_THRESHOLD_PX {
                     *dragged = true;
                 }
-                self.scrub_media_to(x, false)?;
+                if *dragged {
+                    self.preview_media_scrub_to(x)?;
+                }
                 return Ok(());
             }
         }
         match self.contacts.get(&slot).copied() {
-            Some(Contact::MediaScrubbing) => {
-                self.scrub_media_to(x, false)?;
-                Ok(())
-            }
+            Some(Contact::MediaScrubbing) => Ok(()),
             Some(Contact::ColorRibbon) => {
                 if let Some(ribbon) = self.layout.buttons.iter().find(|b| b.action == Action::ColorPicker) {
                     let ribbon_w = f64::from(ribbon.right - ribbon.left).max(1.0);
@@ -3301,16 +3405,19 @@ impl Runtime {
                 }
                 Ok(())
             }
-            Some(Contact::WindowButton(win_id, _, _)) => {
-                niri::focus_window(win_id);
-                self.haptic.suggestion_tap();
-                Ok(())
-            }
             Some(Contact::Swipe) => self.swipe_moved(now),
             Some(Contact::Pending) => {
                 let Some(pending) = self.pending else {
                     return Ok(());
                 };
+                if let Some((_, start_x)) = pending.idle_tap
+                    && (x - start_x).abs() >= 18.0
+                {
+                    self.pending = None;
+                    self.active_button = None;
+                    self.contacts.insert(slot, Contact::Cancelled);
+                    return Ok(());
+                }
                 if let Some(index) = pending.button
                     && self.layout.hit(x, y, self.canvas.height) != Some(index)
                 {
@@ -3411,17 +3518,19 @@ impl Runtime {
                 if steps == 0 {
                     return Ok(());
                 }
-                self.level_poll_ms.get_or_insert(now + LEVEL_POLL_MS);
-                self.level_poll_until_ms = now + LEVEL_POLL_WINDOW_MS;
-                let level_kind = match kind {
-                    SwipeKind::Volume => LevelKind::Volume,
-                    _ => LevelKind::Brightness,
-                };
-                self.level_reader.adjust(level_kind, steps);
+                let prev_step_ms = self.level_last_step_ms;
+                self.level_last_step_ms = now;
                 if let Some(pct) = self.level.percent {
                     let new_pct = (pct as i32 + steps).clamp(0, 100) as u32;
+                    let delta = new_pct as i32 - pct as i32;
                     self.level.percent = Some(new_pct);
+                    if kind == SwipeKind::Volume && steps > 0 && new_pct > 0 {
+                        self.level.muted = false;
+                    }
+                    self.level_pending_steps += delta;
                     self.level_dirty = true;
+                } else {
+                    self.level_pending_steps += steps;
                 }
                 self.level_stepped = true;
                 // Pushing against a stop clicks firmly once, then stays
@@ -3430,11 +3539,25 @@ impl Runtime {
                     .level_kind
                     .is_some_and(|level_kind| at_stop(level_kind, self.level, Some(steps > 0)))
                 {
+                    self.level_haptic_accum = 0;
                     if !std::mem::replace(&mut self.level_stop_felt, true) {
                         self.haptic.firm();
                     }
                 } else {
-                    self.haptic.click();
+                    self.level_stop_felt = false;
+                    let fast_swipe = steps.abs() > 1
+                        || (prev_step_ms != 0
+                            && now.saturating_sub(prev_step_ms) < LEVEL_FAST_STEP_MS);
+                    if fast_swipe {
+                        self.level_haptic_accum += steps;
+                        if self.level_haptic_accum.abs() >= 5 {
+                            self.level_haptic_accum %= 5;
+                            self.haptic.swipe_tick();
+                        }
+                    } else {
+                        self.level_haptic_accum = 0;
+                        self.haptic.click();
+                    }
                 }
                 Ok(())
             }
@@ -3497,36 +3620,23 @@ impl Runtime {
 
     fn touch_up(&mut self, slot: u32) -> Result<()> {
         let now = self.now_ms();
-        if let Some((scrub_slot, _, _)) = self.scrubbing {
-            if scrub_slot == slot {
-                self.scrubbing = None;
-            }
-        }
-        if let Some((scrub_slot, _, dragged)) = self.media_scrubbing.take() {
-            if scrub_slot == slot {
-                if dragged {
-                    self.haptic.suggestion_tap();
-                }
+        if self.media_scrubbing.is_some_and(|(scrub_slot, _, _)| scrub_slot == slot) {
+            let (_, _, dragged) = self.media_scrubbing.take().expect("checked Some");
+            self.contacts.remove(&slot);
+            self.positions.remove(&slot);
+            self.resolve_pending(now)?;
+            if dragged {
+                return self.commit_media_scrub(now);
+            } else {
                 self.media_scrub_progress = None;
-                if !self.visible && !self.suggestions_active {
-                    self.render_idle_bar()?;
-                }
+                self.media_scrub_display_until_ms = None;
+                return self.wake(true);
             }
         }
         self.resolve_pending(now)?;
         self.positions.remove(&slot);
         match self.contacts.remove(&slot) {
-            Some(Contact::MediaScrubbing) => {
-                if let Some((_, _, dragged)) = self.media_scrubbing.take() {
-                    if dragged {
-                        self.haptic.suggestion_tap();
-                    }
-                }
-                self.media_scrub_progress = None;
-                if !self.visible && !self.suggestions_active {
-                    self.render_idle_bar()?;
-                }
-            }
+            Some(Contact::MediaScrubbing) => {}
             Some(Contact::ColorRibbon) => {}
             Some(Contact::EmojiScroll) => {
                 let remaining = self.contacts.values().any(|c| matches!(c, Contact::EmojiScroll));
@@ -3535,14 +3645,21 @@ impl Runtime {
                     self.emoji_scroll_last_centroid = None;
                 }
             }
-            Some(Contact::WindowButton(win_id, _, _)) => {
-                niri::focus_window(win_id);
-                self.haptic.suggestion_tap();
-            }
             Some(Contact::Pending) => {
                 // Lifted within the window: a plain tap.
                 if let Some(pending) = self.pending.take() {
-                    if pending.dark && pending.button.is_some() {
+                    if let Some((target, _)) = pending.idle_tap {
+                        match target {
+                            IdleWidgetTap::KeyboardLayout => {
+                                niri::switch_keyboard_layout_next();
+                                self.haptic.key_press();
+                                self.haptic.key_release();
+                            }
+                            IdleWidgetTap::CopySelected => {
+                                self.copy_selected_text()?;
+                            }
+                        }
+                    } else if pending.dark && pending.button.is_some() {
                         self.keyboard.press(Key::Esc)?;
                         self.keyboard.release()?;
                         self.haptic.key_press();
@@ -3552,7 +3669,7 @@ impl Runtime {
                         self.wake(true)?;
                     } else if let Some(index) = pending.button {
                         let is_emoji_or_sug = self.layout.buttons.get(index)
-                            .map_or(false, |b| matches!(b.action, Action::Suggestion(_) | Action::Emoji(_) | Action::ToggleEmojiStrip | Action::OpenColorPicker | Action::Punctuation(_) | Action::Clipboard(_)));
+                            .is_some_and(|b| matches!(b.action, Action::Suggestion(_) | Action::Emoji(_) | Action::ToggleEmojiStrip | Action::OpenColorPicker | Action::Punctuation(_) | Action::Clipboard(_)));
                         self.press_button(index, now)?;
                         if !is_emoji_or_sug {
                             self.keyboard.release()?;
@@ -3567,12 +3684,12 @@ impl Runtime {
             }
             Some(Contact::Button(index)) => {
                 let is_emoji = self.layout.buttons.get(index)
-                    .map_or(false, |b| matches!(b.action, Action::Emoji(_)));
+                    .is_some_and(|b| matches!(b.action, Action::Emoji(_)));
                 if is_emoji {
                     self.press_button(index, now)?;
                 } else {
                     let is_suggestion = self.layout.buttons.get(index)
-                        .map_or(false, |b| matches!(b.action, Action::Suggestion(_)));
+                        .is_some_and(|b| matches!(b.action, Action::Suggestion(_)));
                     self.keyboard.release()?;
                     if !is_suggestion {
                         self.haptic.key_release();
@@ -3635,7 +3752,11 @@ impl Runtime {
                 // unevenly over a few milliseconds. Ending the swipe on the first
                 // lifted finger avoids accidentally switching to the other gesture level.
                 self.swipe = None;
-                if self.level_kind.is_some() {
+                if let Some(kind) = self.level_kind {
+                    let pending = std::mem::take(&mut self.level_pending_steps);
+                    if pending != 0 {
+                        self.level_reader.adjust(kind, pending);
+                    }
                     self.overlay_hide_ms = Some(now + LEVEL_LINGER_MS);
                 }
                 if let Some(mode_swipe) = self.mode_swipe.take() {
@@ -3662,7 +3783,6 @@ impl Runtime {
             return Ok(());
         }
         let now = self.now_ms();
-        self.last_activity_ms = now;
         self.last_touchbar_activity_ms = now;
         if self.idle_sleeping || self.idle_dimmed {
             self.idle_sleeping = false;
@@ -3711,48 +3831,16 @@ impl Runtime {
         }
 
         if key == Key::LeftShift as u32 || key == Key::RightShift as u32 {
-            self.shift_down = pressed;
+            self.shift_down = self.active_modifiers.contains(&(Key::LeftShift as u32))
+                || self.active_modifiers.contains(&(Key::RightShift as u32));
         }
 
-        self.last_activity_ms = now;
         self.last_touchbar_activity_ms = now;
 
-        if self.config.activity_backlight {
+        if pressed {
+            self.restore_activity_backlight(now);
+        } else if self.config.activity_backlight {
             self.activity_deadline_ms = Some(now + self.config.activity_timeout_ms);
-            let fading_out = self
-                .backlight_fade
-                .as_ref()
-                .is_some_and(|fade| fade.to == 0);
-            if (self.activity_dimmed || fading_out) && pressed {
-                let brightness = match self.activity_restore_brightness {
-                    Some(brightness) if brightness > 0 => Some(brightness),
-                    _ => match self
-                        .activity_max_brightness
-                        .map(Ok)
-                        .unwrap_or_else(kbdlight::maximum_brightness)
-                    {
-                        Ok(brightness) if brightness > 0 => {
-                            self.activity_max_brightness = Some(brightness);
-                            Some(brightness)
-                        }
-                        Ok(_) => None,
-                        Err(error) => {
-                            eprintln!("t2-touchbar-ultra: read maximum keyboard brightness: {error:#}");
-                            None
-                        }
-                    },
-                };
-                if let Some(brightness) = brightness {
-                    let already_fading_in = self
-                        .backlight_fade
-                        .as_ref()
-                        .is_some_and(|fade| fade.to == brightness && brightness > 0);
-                    if !already_fading_in {
-                        let current = self.activity_current_brightness.unwrap_or(0);
-                        self.start_backlight_fade(now, current, brightness);
-                    }
-                }
-            }
         }
 
         if self.touch_id != TouchIdState::Idle {
@@ -3941,6 +4029,10 @@ impl Runtime {
 
     fn tick(&mut self) -> Result<()> {
         let now = self.now_ms();
+        if now >= self.next_quiet_check_ms {
+            self.next_quiet_check_ms = now + 5_000;
+            self.haptic.set_quiet_mode(self.config.is_quiet_now());
+        }
         if let Some((key_code, due_ms)) = self.repeat_key {
             if now >= due_ms {
                 if let Some(key) = code_to_key(key_code) {
@@ -3969,9 +4061,8 @@ impl Runtime {
         }
         if let Some(toast) = &self.word_toast {
             if now >= toast.expire_ms {
-                self.word_toast = None;
-                self.render_idle_bar()?;
-            } else if toast.is_fast {
+                self.dismiss_word_toast()?;
+            } else if toast.is_fast && now >= toast.next_frame_ms {
                 self.render_word_toast(now)?;
             }
         }
@@ -4077,7 +4168,6 @@ impl Runtime {
             && !self.overlay_shown
             && self.swipe.is_none()
             && self.toast.is_none()
-            && self.word_toast.is_none()
         {
             if self.idle_sleeping {
                 self.cached_battery = status::read_battery();
@@ -4200,7 +4290,7 @@ impl Runtime {
                 deadlines.push(toast.expire_ms);
             }
             if toast.is_fast {
-                deadlines.push(now + 25);
+                deadlines.push(toast.next_frame_ms.max(now + 1));
             }
         }
         if let Some(expire) = self.clipboard_expire_ms {
@@ -4459,37 +4549,34 @@ fn main() -> Result<()> {
     main_input
         .udev_assign_seat("seat0")
         .map_err(|()| anyhow::anyhow!("assign main seat"))?;
-    let (touch_id_rx, mut touch_id_wake) = touchid::watch()?;
+    let (touch_id_rx, touch_id_wake) = touchid::watch()?;
     touch_id_wake.set_nonblocking(true)?;
-    let mut kbd_wake = kbdlight::watch()?;
+    let kbd_wake = kbdlight::watch()?;
     kbd_wake.set_nonblocking(true)?;
-    let tracks = if runtime.config.show_track_changes {
+    let mut tracks = if runtime.config.show_track_changes {
         let (receiver, wake) = mpris::watch_tracks()?;
         wake.set_nonblocking(true)?;
         Some((receiver, wake))
     } else {
         None
     };
-    let niri = if let Ok((watcher, wake)) = niri::NiriWatcher::spawn() {
+    let mut niri = if let Ok((watcher, wake)) = niri::NiriWatcher::spawn() {
         let _ = wake.set_nonblocking(true);
         Some((watcher, wake))
     } else {
         None
     };
-    let (text_input_rx, text_input_wake, _text_input_running) = match TextInputWatcher::spawn() {
+    let (text_input_rx, mut text_input_wake, _text_input_running) = match TextInputWatcher::spawn() {
         Ok(t) => (Some(t.0), Some(t.1), Some(t.2)),
         Err(e) => {
             eprintln!("Wayland text_input watcher unavailable: {:?}", e);
             (None, None, None)
         }
     };
-    let mut lookup = if runtime.config.word_lookup {
-        Some(lookup::start_selection_lookup_with_delay(
-            runtime.config.word_lookup_delay_ms,
-        ))
-    } else {
-        None
-    };
+    let mut lookup = Some(lookup::start_selection_watcher(
+        runtime.config.word_lookup,
+        runtime.config.word_lookup_delay_ms,
+    ));
     let mut sleep = match sleep::watch() {
         Ok((rx, wake)) => {
             let _ = wake.set_nonblocking(true);
@@ -4501,6 +4588,10 @@ fn main() -> Result<()> {
         }
     };
     let mut touch_device: Option<InputDevice> = None;
+    let mut touch_id_alive = true;
+    let mut kbd_alive = true;
+    let mut level_alive = true;
+    let mut predict_alive = true;
 
     while !STOP.load(Ordering::Relaxed) {
         let mut poll_fds = [
@@ -4515,17 +4606,17 @@ fn main() -> Result<()> {
                 revents: 0,
             },
             pollfd {
-                fd: touch_id_wake.as_raw_fd(),
+                fd: if touch_id_alive { touch_id_wake.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
             pollfd {
-                fd: kbd_wake.as_raw_fd(),
+                fd: if kbd_alive { kbd_wake.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
             pollfd {
-                fd: runtime.level_wake.as_raw_fd(),
+                fd: if level_alive { runtime.level_wake.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -4542,7 +4633,7 @@ fn main() -> Result<()> {
                 revents: 0,
             },
             pollfd {
-                fd: runtime.predict_wake.as_raw_fd(),
+                fd: if predict_alive { runtime.predict_wake.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -4576,132 +4667,173 @@ fn main() -> Result<()> {
         let loop_now_ms = runtime.now_ms();
         runtime.check_theme_reload(loop_now_ms)?;
 
-        if poll_fds[2].revents & libc::POLLIN != 0 {
-            let mut discard = [0u8; 64];
-            while touch_id_wake.read(&mut discard).is_ok() {}
+        if poll_fds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if !drain_wake(&touch_id_wake) {
+                touch_id_alive = false;
+            }
             while let Ok(state) = touch_id_rx.try_recv() {
                 runtime.touch_id_changed(state)?;
             }
         }
 
-        if poll_fds[3].revents & libc::POLLIN != 0 {
-            let mut discard = [0u8; 64];
-            while kbd_wake.read(&mut discard).is_ok() {}
+        if poll_fds[3].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if !drain_wake(&kbd_wake) {
+                kbd_alive = false;
+            }
             runtime.keyboard_backlight_changed()?;
         }
 
-        if poll_fds[5].revents & libc::POLLIN != 0
-            && let Some((receiver, wake)) = &tracks
-        {
-            let mut discard = [0u8; 64];
-            while (&*wake).read(&mut discard).is_ok() {}
-            while let Ok(track) = receiver.try_recv() {
-                runtime.track_changed(track)?;
-            }
-        }
-
-        if poll_fds[6].revents & libc::POLLIN != 0
-            && let Some((watcher, wake)) = &niri
-        {
-            let mut discard = [0u8; 64];
-            while (&*wake).read(&mut discard).is_ok() {}
-            for event in watcher.try_recv() {
-                match event {
-                    niri::NiriEvent::Window(win) => runtime.active_window_changed(win)?,
-                    niri::NiriEvent::Layout(layout) => runtime.keyboard_layout_changed(layout)?,
-                    niri::NiriEvent::Workspace(ws) => runtime.workspace_changed(ws)?,
+        if poll_fds[5].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut alive = true;
+            if let Some((receiver, wake)) = &tracks {
+                alive = drain_wake(wake);
+                while let Ok(track) = receiver.try_recv() {
+                    runtime.track_changed(track)?;
                 }
             }
+            if !alive {
+                tracks = None;
+            }
         }
 
-        if poll_fds[4].revents & libc::POLLIN != 0 {
-            let mut discard = [0u8; 64];
-            while (&runtime.level_wake).read(&mut discard).is_ok() {}
+        if poll_fds[6].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut alive = true;
+            if let Some((watcher, wake)) = &niri {
+                alive = drain_wake(wake);
+                for event in watcher.try_recv() {
+                    match event {
+                        niri::NiriEvent::Window(win) => runtime.active_window_changed(win)?,
+                        niri::NiriEvent::Layout(layout) => runtime.keyboard_layout_changed(layout)?,
+                        niri::NiriEvent::Workspace(ws) => runtime.workspace_changed(ws)?,
+                        niri::NiriEvent::Windows(wins) => runtime.windows_changed(wins)?,
+                    }
+                }
+            }
+            if !alive {
+                niri = None;
+            }
+        }
+
+        if poll_fds[4].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if !drain_wake(&runtime.level_wake) {
+                level_alive = false;
+            }
             runtime.levels_read();
         }
 
-        if poll_fds[7].revents & libc::POLLIN != 0 {
-            let mut discard = [0u8; 64];
-            while (&runtime.predict_wake).read(&mut discard).is_ok() {}
-            if runtime.predictor.poll_responses() && runtime.suggestions_active {
-                runtime.refresh_suggestions_from_context()?;
+        if poll_fds[7].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if !drain_wake(&runtime.predict_wake) {
+                predict_alive = false;
+            }
+            if runtime.predictor.poll_responses() {
+                runtime.on_predict_responses_ready()?;
             }
         }
 
-        if poll_fds[8].revents & libc::POLLIN != 0
-            && let (Some(rx), Some(wake)) = (&text_input_rx, &text_input_wake)
-        {
-            let mut discard = [0u8; 64];
-            while (&*wake).read(&mut discard).is_ok() {}
-            while let Ok(event) = rx.try_recv() {
-                match event {
-                    TextInputEvent::Activated => {
-                        runtime.text_input_focused = true;
-                        runtime.suggestions_manually_dismissed = false;
-                        if runtime.is_text_input_allowed() {
-                            runtime.suggestions_active = true;
-                            let _ = runtime.backlight.set(runtime.config.active_brightness);
-                            let _ = runtime.refresh_suggestions_from_context();
-                        }
-                    }
-                    TextInputEvent::Deactivated => {
-                        runtime.text_input_focused = false;
-                        runtime.text_input_has_surrounding = false;
-                        runtime.suggestions_manually_dismissed = false;
-                        if runtime.suggestions_active && !runtime.is_agy_active() {
-                            let _ = runtime.dismiss_suggestions();
-                        }
-                    }
-                    TextInputEvent::SurroundingText { text, cursor } => {
-                        runtime.text_input_focused = true;
-                        runtime.text_input_has_surrounding = true;
-                        let byte_idx = cursor.min(text.len());
-                        let mut safe_idx = byte_idx;
-                        while safe_idx > 0 && !text.is_char_boundary(safe_idx) {
-                            safe_idx -= 1;
-                        }
-                        let line_start = text[..safe_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
-                        let line_end = text[safe_idx..].find('\n').map(|i| safe_idx + i).unwrap_or(text.len());
-                        let line_text = &text[line_start..line_end];
-                        let line_cursor_chars = text[line_start..safe_idx].chars().count();
-
-                        runtime.input_chars = line_text.chars().collect();
-                        runtime.cursor_pos = line_cursor_chars;
-                        if !line_text.trim().is_empty() {
+        if poll_fds[8].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut alive = true;
+            if let (Some(rx), Some(wake)) = (&text_input_rx, &text_input_wake) {
+                alive = drain_wake(wake);
+                while let Ok(event) = rx.try_recv() {
+                    match event {
+                        TextInputEvent::Activated => {
+                            runtime.text_input_focused = true;
                             runtime.suggestions_manually_dismissed = false;
+                            if runtime.is_text_input_allowed() {
+                                if runtime.config.clipboard_history
+                                    && !runtime.clipboard_manager.items().is_empty()
+                                {
+                                    runtime.suggestions_active = true;
+                                    let _ = runtime.backlight.set(runtime.config.active_brightness);
+                                }
+                                let _ = runtime.refresh_suggestions_from_context();
+                            }
                         }
-                        if runtime.is_text_input_allowed() {
-                            if !runtime.suggestions_manually_dismissed || !line_text.trim().is_empty() {
-                                runtime.suggestions_active = true;
-                                runtime.backlight.set(runtime.config.active_brightness)?;
+                        TextInputEvent::Deactivated => {
+                            runtime.text_input_focused = false;
+                            runtime.text_input_has_surrounding = false;
+                            runtime.suggestions_manually_dismissed = false;
+                            if runtime.suggestions_active && !runtime.is_agy_active() {
+                                let _ = runtime.dismiss_suggestions();
+                            }
+                        }
+                        TextInputEvent::SurroundingText { text, cursor } => {
+                            runtime.text_input_focused = true;
+                            runtime.text_input_has_surrounding = true;
+                            let byte_idx = cursor.min(text.len());
+                            let mut safe_idx = byte_idx;
+                            while safe_idx > 0 && !text.is_char_boundary(safe_idx) {
+                                safe_idx -= 1;
+                            }
+                            let line_start = text[..safe_idx].rfind('\n').map(|i| i + 1).unwrap_or(0);
+                            let line_end = text[safe_idx..].find('\n').map(|i| safe_idx + i).unwrap_or(text.len());
+                            let line_text = &text[line_start..line_end];
+                            let line_cursor_chars = text[line_start..safe_idx].chars().count();
+
+                            let all_chars: Vec<char> = line_text.chars().collect();
+                            if all_chars.len() > MAX_INPUT_CHARS {
+                                let half = MAX_INPUT_CHARS / 2;
+                                let win_start = line_cursor_chars
+                                    .saturating_sub(half)
+                                    .min(all_chars.len() - MAX_INPUT_CHARS);
+                                runtime.input_chars =
+                                    all_chars[win_start..win_start + MAX_INPUT_CHARS].to_vec();
+                                runtime.cursor_pos =
+                                    line_cursor_chars.saturating_sub(win_start).min(runtime.input_chars.len());
+                            } else {
+                                runtime.input_chars = all_chars;
+                                runtime.cursor_pos = line_cursor_chars.min(runtime.input_chars.len());
+                            }
+                            if !line_text.trim().is_empty() {
+                                runtime.suggestions_manually_dismissed = false;
+                            }
+                            if runtime.is_text_input_allowed()
+                                && (!runtime.suggestions_manually_dismissed || !line_text.trim().is_empty())
+                            {
                                 runtime.refresh_suggestions_from_context()?;
                             }
                         }
                     }
                 }
             }
-        }
-
-        if poll_fds[9].revents & libc::POLLIN != 0
-            && let Some((rx, wake)) = &mut lookup
-        {
-            let mut discard = [0u8; 64];
-            while wake.read(&mut discard).is_ok() {}
-            while let Ok(def) = rx.try_recv() {
-                let _ = runtime.on_word_definition(def, loop_now_ms);
+            if !alive {
+                text_input_wake = None;
             }
         }
 
-        if poll_fds[10].revents & libc::POLLIN != 0
-            && let Some((rx, wake)) = &mut sleep
-        {
-            let mut discard = [0u8; 64];
-            while wake.read(&mut discard).is_ok() {}
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    SleepEvent::Suspending => runtime.on_suspend(),
-                    SleepEvent::Resumed => runtime.on_resume(),
+        if poll_fds[9].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut alive = true;
+            if let Some((rx, wake)) = &mut lookup {
+                alive = drain_wake(wake);
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        lookup::SelectionEvent::SelectionChanged(sel) => {
+                            let _ = runtime.on_selection_changed(sel, loop_now_ms);
+                        }
+                        lookup::SelectionEvent::WordDefinition(def) => {
+                            let _ = runtime.on_word_definition(def, loop_now_ms);
+                        }
+                    }
                 }
+            }
+            if !alive {
+                lookup = None;
+            }
+        }
+
+        if poll_fds[10].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            let mut alive = true;
+            if let Some((rx, wake)) = &mut sleep {
+                alive = drain_wake(wake);
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        SleepEvent::Suspending => runtime.on_suspend(),
+                        SleepEvent::Resumed => runtime.on_resume(),
+                    }
+                }
+            }
+            if !alive {
+                sleep = None;
             }
         }
 
@@ -4767,7 +4899,7 @@ fn main() -> Result<()> {
                     Event::Pointer(pointer) if pointer.device().name() != "T2 Touch Bar" => {
                         match pointer {
                             PointerEvent::Button(btn) if btn.button_state() == ButtonState::Pressed => {
-                                runtime.on_pointer_click()?;
+                                runtime.on_pointer_click(btn.button())?;
                             }
                             _ => {
                                 runtime.on_keyboard_or_trackpad_activity(runtime.now_ms())?;
@@ -4790,6 +4922,30 @@ fn main() -> Result<()> {
     runtime.turn_off()?;
     runtime.restore_activity_backlight_on_exit();
     Ok(())
+}
+
+fn key_clears_selection(
+    key: Key,
+    has_ctrl: bool,
+    has_alt: bool,
+    has_meta: bool,
+    has_shift: bool,
+) -> bool {
+    match key {
+        Key::CapsLock => false,
+        Key::Esc => true,
+        Key::Left
+        | Key::Right
+        | Key::Up
+        | Key::Down
+        | Key::Home
+        | Key::End
+        | Key::PageUp
+        | Key::PageDown => !has_shift,
+        Key::C | Key::X | Key::V if has_ctrl || has_meta => true,
+        _ if has_ctrl || has_alt || has_meta => false,
+        _ => true,
+    }
 }
 
 fn is_function_modifier(key: u32) -> bool {
@@ -4858,6 +5014,202 @@ fn has_physical_escape() -> bool {
         .and_then(|rest| rest.split(',').next())
         .and_then(|major| major.parse::<u32>().ok())
         .is_some_and(|major| major >= 16)
+}
+
+const MEDIA_NEEDLE_GRAB_RADIUS: f64 = 38.0;
+const MEDIA_SCRUB_DRAG_THRESHOLD_PX: f64 = 6.0;
+
+fn should_grab_media_needle(
+    x: f64,
+    capsule: Option<(f32, f32)>,
+    needle_x: Option<f32>,
+) -> bool {
+    let (Some((b_left, b_right)), Some(needle_x)) = (capsule, needle_x) else {
+        return false;
+    };
+    let in_capsule = x >= f64::from(b_left) - 12.0 && x <= f64::from(b_right) + 12.0;
+    in_capsule && (x - f64::from(needle_x)).abs() <= MEDIA_NEEDLE_GRAB_RADIUS
+}
+
+fn stat_ppid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+fn title_has_tui_tool(title: &str, tool: &str) -> bool {
+    if title == tool {
+        return true;
+    }
+    for (idx, _) in title.match_indices(tool) {
+        let before = &title[..idx];
+        let after = &title[idx + tool.len()..];
+        if (before.is_empty() && after.starts_with(' '))
+            || (before.ends_with(" - ") && after.is_empty())
+            || (before.ends_with(' ') && after.starts_with(' '))
+            || (before.ends_with('(') && after.starts_with(')'))
+            || (before.ends_with('[') && after.starts_with(']'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn drain_wake(stream: &UnixStream) -> bool {
+    let mut discard = [0u8; 64];
+    loop {
+        match (&*stream).read(&mut discard) {
+            Ok(0) => return false,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
+fn compute_is_agy(win: &niri::ActiveWindow, app_id: &str, title: &str) -> bool {
+    if title.contains("agy")
+        || title.contains("antigravity")
+        || app_id.contains("agy")
+        || app_id.contains("antigravity")
+    {
+        return true;
+    }
+
+    let Some(pid) = win.pid else {
+        return false;
+    };
+    if let Ok(cmd) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
+        let cmd_lower = cmd.to_lowercase();
+        if cmd_lower.contains("agy") || cmd_lower.contains("antigravity") {
+            return true;
+        }
+    }
+    // Fast path: read only direct child PIDs via /proc/{pid}/task/*/children (O(children) instead of O(all PIDs)).
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        let mut saw_children_file = false;
+        for task in tasks.flatten() {
+            let children_path = task.path().join("children");
+            if let Ok(children) = std::fs::read_to_string(children_path) {
+                saw_children_file = true;
+                for child_pid in children.split_whitespace() {
+                    if let Ok(cmd) = std::fs::read_to_string(format!("/proc/{child_pid}/cmdline")) {
+                        let cmd_lower = cmd.to_lowercase();
+                        if cmd_lower.contains("agy") || cmd_lower.contains("antigravity") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        if saw_children_file {
+            return false;
+        }
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(child_pid) = file_name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(status) = std::fs::read_to_string(format!("/proc/{child_pid}/stat")) else {
+            continue;
+        };
+        if stat_ppid(&status) == Some(pid)
+            && let Ok(cmd) = std::fs::read_to_string(format!("/proc/{child_pid}/cmdline"))
+        {
+            let cmd_lower = cmd.to_lowercase();
+            if cmd_lower.contains("agy") || cmd_lower.contains("antigravity") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_window_flags(config: &Config, win: Option<&niri::ActiveWindow>) -> (bool, bool, bool) {
+    let Some(win) = win else {
+        return (false, false, false);
+    };
+    let app_id = win.app_id.as_deref().unwrap_or("").to_lowercase();
+    let title = win.title.to_lowercase();
+    let is_agy = compute_is_agy(win, &app_id, &title);
+
+    if !config.predictive_typing && !config.clipboard_history {
+        return (is_agy, false, false);
+    }
+
+    let allowed = if is_agy {
+        true
+    } else if app_id.contains("alacritty")
+        || app_id.contains("kitty")
+        || app_id.contains("foot")
+        || app_id.contains("wezterm")
+        || app_id.contains("terminal")
+        || app_id.contains("konsole")
+        || app_id.contains("xterm")
+        || app_id.contains("urxvt")
+        || app_id.contains("rxvt")
+        || app_id.contains("st")
+        || app_id.contains("terminology")
+        || app_id.contains("tilix")
+        || app_id.contains("terminator")
+        || app_id.contains("ghostty")
+    {
+        false
+    } else {
+        const TUI_TOOLS: &[&str] = &[
+            "btop", "htop", "top", "yazi", "ranger", "nvim", "neovim", "vim", "vi",
+            "nano", "emacs", "tmux", "screen", "lazygit", "lazydocker", "mc",
+            "midnight commander", "fzf", "ncdu", "gdu", "less", "man", "fish", "bash", "zsh",
+        ];
+        const NON_TEXT_APPS: &[&str] = &[
+            "pavucontrol", "mpv", "vlc", "imv", "swappy", "calculator", "galculator",
+            "kcalc", "gnome-calculator", "blueman", "nm-connection-editor", "piper",
+        ];
+        !TUI_TOOLS.iter().any(|t| title_has_tui_tool(&title, t))
+            && !NON_TEXT_APPS.iter().any(|app| app_id.contains(app))
+    };
+
+    if !allowed {
+        return (is_agy, false, false);
+    }
+
+    let direct_target = app_id.contains("telegram")
+        || title.contains("telegram")
+        || app_id.contains("discord")
+        || app_id.contains("slack")
+        || app_id.contains("signal")
+        || app_id.contains("element")
+        || app_id.contains("viber")
+        || app_id.contains("skype")
+        || app_id.contains("whatsapp")
+        || app_id.contains("thunderbird")
+        || app_id.contains("obsidian")
+        || app_id.contains("notes")
+        || app_id.contains("gedit")
+        || app_id.contains("kate")
+        || app_id.contains("kwrite")
+        || app_id.contains("sublime")
+        || app_id.contains("libreoffice")
+        || app_id.contains("soffice")
+        || app_id.contains("writer")
+        || !(app_id.contains("firefox")
+            || app_id.contains("chrome")
+            || app_id.contains("chromium")
+            || app_id.contains("brave")
+            || app_id.contains("zen")
+            || app_id.contains("epiphany")
+            || app_id.contains("edge")
+            || app_id.contains("vivaldi")
+            || app_id.contains("tor"));
+
+    (is_agy, allowed, direct_target)
 }
 
 #[cfg(test)]
@@ -5030,6 +5382,7 @@ mod tests {
     #[test]
     fn test_next_word_prediction_mode() {
         let (mut predictor, _) = predict::Predictor::new();
+        predictor.seed_cache("ru", true, "привет", vec!["как дела".into(), "всем".into()]);
         // Predicting next words after "привет"
         let nexts = predictor.suggest("", Some("привет"), "RU");
         assert!(!nexts.is_empty(), "Next word suggestions must not be empty after applying word");
@@ -5080,6 +5433,7 @@ mod tests {
         assert_eq!(ctx4.previous_word, Some("практичный".to_string()));
 
         let (mut predictor, _) = predict::Predictor::new();
+        predictor.seed_cache("ru", false, "спос", vec!["способ".into(), "способен".into()]);
         let suggestions = predictor.suggest(&ctx4.current_prefix, ctx4.previous_word.as_deref(), "RU");
         assert!(!suggestions.is_empty());
         assert!(suggestions.iter().all(|s| s.starts_with("спос")), "All suggestions must start with 'спос'");
@@ -5089,7 +5443,7 @@ mod tests {
     #[test]
     fn test_color_picker_button_and_wtype_emoji() {
         let candidates = vec!["способ".to_string()];
-        let layout = renderer::Layout::suggestions(2170, &candidates, "спос", true, None, &[]);
+        let layout = renderer::Layout::suggestions(2170, &candidates, "спос", true, &[], false);
         let has_palette = layout.buttons.iter().any(|b| b.action == renderer::Action::OpenColorPicker);
         assert!(has_palette, "Palette button must exist in suggestions strip");
 
@@ -5154,5 +5508,68 @@ mod tests {
         // Clipboard history panel must display for 30 seconds
         let clip_expire = now + 30_000;
         assert_eq!(clip_expire - now, 30_000);
+    }
+
+    #[test]
+    fn test_media_needle_grab_only_hits_near_needle() {
+        let capsule = Some((700.0, 1200.0));
+        let needle = Some(950.0);
+
+        // Directly on needle or within fingertip grab radius -> drag enabled
+        assert!(should_grab_media_needle(950.0, capsule, needle));
+        assert!(should_grab_media_needle(920.0, capsule, needle));
+        assert!(should_grab_media_needle(980.0, capsule, needle));
+
+        // Elsewhere inside media widget -> treated as ordinary tap (turns off info panel)
+        assert!(!should_grab_media_needle(760.0, capsule, needle));
+        assert!(!should_grab_media_needle(1120.0, capsule, needle));
+
+        // Without active needle -> never intercepts
+        assert!(!should_grab_media_needle(950.0, capsule, None));
+    }
+
+    #[test]
+    fn test_cached_window_flags_classify_apps() {
+        let cfg = Config::default();
+
+        let telegram = niri::ActiveWindow {
+            title: "Telegram".into(),
+            app_id: Some("org.telegram.desktop".into()),
+            pid: None,
+        };
+        let (_, allowed, direct) = compute_window_flags(&cfg, Some(&telegram));
+        assert!(allowed);
+        assert!(direct);
+
+        let term = niri::ActiveWindow {
+            title: "bash".into(),
+            app_id: Some("Alacritty".into()),
+            pid: None,
+        };
+        let (_, allowed_term, _) = compute_window_flags(&cfg, Some(&term));
+        assert!(!allowed_term);
+
+        let tui = niri::ActiveWindow {
+            title: "nvim src/main.rs".into(),
+            app_id: Some("firefox".into()),
+            pid: None,
+        };
+        let (_, allowed_tui, _) = compute_window_flags(&cfg, Some(&tui));
+        assert!(!allowed_tui);
+    }
+
+    #[test]
+    fn test_key_clears_selection() {
+        assert!(key_clears_selection(Key::Esc, false, false, false, false));
+        assert!(key_clears_selection(Key::C, true, false, false, false));
+        assert!(key_clears_selection(Key::C, true, false, false, true));
+        assert!(key_clears_selection(Key::X, true, false, false, false));
+        assert!(key_clears_selection(Key::V, true, false, false, false));
+        assert!(key_clears_selection(Key::Left, false, false, false, false));
+        assert!(!key_clears_selection(Key::Left, false, false, false, true));
+        assert!(!key_clears_selection(Key::A, true, false, false, false));
+        assert!(!key_clears_selection(Key::CapsLock, false, false, false, false));
+        assert!(key_clears_selection(Key::A, false, false, false, false));
+        assert!(key_clears_selection(Key::Space, false, false, false, false));
     }
 }

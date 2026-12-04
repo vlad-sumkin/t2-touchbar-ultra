@@ -42,6 +42,9 @@ impl Rgb {
 
 pub fn parse_color(value: &str) -> Option<Rgb> {
     let s = value.trim().strip_prefix('#')?;
+    if !s.is_ascii() {
+        return None;
+    }
     match s.len() {
         3 => {
             let r = u8::from_str_radix(&s[0..1], 16).ok()?;
@@ -49,10 +52,17 @@ pub fn parse_color(value: &str) -> Option<Rgb> {
             let b = u8::from_str_radix(&s[2..3], 16).ok()?;
             Some(Rgb(r * 17, g * 17, b * 17))
         }
-        6 | 8 => {
+        6 => {
             let r = u8::from_str_radix(&s[0..2], 16).ok()?;
             let g = u8::from_str_radix(&s[2..4], 16).ok()?;
             let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            Some(Rgb(r, g, b))
+        }
+        8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            let _a = u8::from_str_radix(&s[6..8], 16).ok()?;
             Some(Rgb(r, g, b))
         }
         _ => None,
@@ -229,7 +239,9 @@ impl Theme {
         }
         let body = toml::to_string_pretty(self).context("serialize theme")?;
         let header = "# T2 Touchbar Ultra color theme (live reload supported)\n\n";
-        fs::write(&path, format!("{header}{body}")).with_context(|| format!("write {}", path.display()))?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, format!("{header}{body}")).with_context(|| format!("write {}", tmp.display()))?;
+        fs::rename(&tmp, &path).with_context(|| format!("rename {} to {}", tmp.display(), path.display()))?;
         Ok(path)
     }
 }

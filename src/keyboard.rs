@@ -45,12 +45,18 @@ const ALLOWED_KEYS: &[Key] = &[
     Key::Space,
     Key::Enter,
     Key::Tab,
+    Key::Left,
+    Key::Right,
+    Key::Up,
+    Key::Down,
     Key::LeftShift,
     Key::RightShift,
     Key::LeftCtrl,
     Key::RightCtrl,
     Key::LeftAlt,
     Key::RightAlt,
+    Key::LeftMeta,
+    Key::RightMeta,
     Key::A, Key::B, Key::C, Key::D, Key::E, Key::F, Key::G, Key::H, Key::I, Key::J,
     Key::K, Key::L, Key::M, Key::N, Key::O, Key::P, Key::Q, Key::R, Key::S, Key::T,
     Key::U, Key::V, Key::W, Key::X, Key::Y, Key::Z,
@@ -177,14 +183,6 @@ impl VirtualKeyboard {
         }
         Ok(())
     }
-
-    pub fn paste_clipboard(&mut self) -> Result<()> {
-        self.tap_combination(&[Key::LeftShift, Key::Insert])
-    }
-
-    pub fn paste_ctrl_v(&mut self) -> Result<()> {
-        self.tap_combination(&[Key::LeftCtrl, Key::V])
-    }
 }
 
 pub fn char_to_key(ch: char, layout: &str) -> Option<(Key, bool)> {
@@ -251,8 +249,6 @@ pub fn char_to_key(ch: char, layout: &str) -> Option<(Key, bool)> {
             'ь' => Key::M,
             'б' => Key::Comma,
             'ю' => Key::Dot,
-            'ё' => Key::Backslash,
-            '-' => Key::Minus,
             ' ' => Key::Space,
             '0' => Key::Num0,
             '1' => Key::Num1,
@@ -346,11 +342,7 @@ fn char_to_key_en(lower: char, is_upper: bool) -> Option<(Key, bool)> {
         '7' => Key::Num7,
         '8' => Key::Num8,
         '9' => Key::Num9,
-        '-' => Key::Minus,
         ' ' => Key::Space,
-        '\'' => Key::Apostrophe,
-        ',' => Key::Comma,
-        '.' => Key::Dot,
         _ => return None,
     };
     Some((key, is_upper))

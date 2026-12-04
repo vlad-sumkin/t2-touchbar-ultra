@@ -128,10 +128,11 @@ impl PersistentState {
     }
 
     fn clamp(&mut self, config: &Config) {
+        let max_timeout = config.maximum_timeout_ms.max(config.minimum_timeout_ms);
         for learned in [&mut self.media, &mut self.function, &mut self.special] {
             learned.timeout_ms = learned
                 .timeout_ms
-                .clamp(config.minimum_timeout_ms, config.maximum_timeout_ms);
+                .clamp(config.minimum_timeout_ms, max_timeout);
         }
     }
 }
@@ -264,7 +265,7 @@ impl TimeoutLearner {
         self.pending.map(|record| {
             record
                 .off_ms
-                .saturating_add(config.continuation_window_ms + 1)
+                .saturating_add(config.continuation_window_ms.saturating_add(1))
         })
     }
 }

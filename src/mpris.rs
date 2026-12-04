@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result};
 use zbus::blocking::{Connection, MessageIterator, connection::Builder};
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
-use zbus::{MatchRule, message::Type};
+use zbus::message::Type;
 
 const PREFIX: &str = "org.mpris.MediaPlayer2.";
 const PATH: &str = "/org/mpris/MediaPlayer2";
@@ -30,10 +30,17 @@ const CALL_TIMEOUT: Duration = Duration::from_millis(200);
 
 pub type PlaybackSample = (u64, Option<u64>, bool, std::time::Instant);
 
+enum MprisCommand {
+    SetPosition(u64),
+    Seek { offset_us: i64 },
+    ResetPlayer,
+}
+
 #[derive(Clone)]
 pub struct PositionSampler {
     shared: Arc<Mutex<Option<PlaybackSample>>>,
     active: Arc<AtomicBool>,
+    cmd_tx: Option<Sender<MprisCommand>>,
 }
 
 impl PositionSampler {
@@ -42,6 +49,7 @@ impl PositionSampler {
         let active = Arc::new(AtomicBool::new(false));
         let shared_clone = Arc::clone(&shared);
         let active_clone = Arc::clone(&active);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<MprisCommand>();
 
         thread::Builder::new()
             .name("mpris-pos".to_owned())
@@ -49,9 +57,49 @@ impl PositionSampler {
                 let mut connection: Option<Connection> = None;
                 let mut query_state = PositionQueryState::default();
                 while !crate::STOP.load(Ordering::Relaxed) {
-                    if !active_clone.load(Ordering::Relaxed) {
+                    let is_active = active_clone.load(Ordering::Relaxed);
+                    let wait = if is_active {
+                        Duration::from_millis(500)
+                    } else {
                         query_state.reset();
-                        thread::sleep(Duration::from_millis(300));
+                        Duration::from_millis(300)
+                    };
+
+                    let mut handled_cmd = false;
+                    match cmd_rx.recv_timeout(wait) {
+                        Ok(first) => {
+                            let mut cmds = vec![first];
+                            while let Ok(more) = cmd_rx.try_recv() {
+                                cmds.push(more);
+                            }
+                            if connection.is_none() {
+                                connection = Builder::session()
+                                    .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
+                                    .ok();
+                            }
+                            for cmd in cmds {
+                                match cmd {
+                                    MprisCommand::ResetPlayer => query_state.reset(),
+                                    MprisCommand::SetPosition(target_us) => {
+                                        if let Some(conn) = connection.as_ref() {
+                                            execute_set_position(conn, &mut query_state, target_us);
+                                            handled_cmd = true;
+                                        }
+                                    }
+                                    MprisCommand::Seek { offset_us } => {
+                                        if let Some(conn) = connection.as_ref() {
+                                            execute_seek(conn, &mut query_state, offset_us);
+                                            handled_cmd = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+
+                    if !active_clone.load(Ordering::Relaxed) && !handled_cmd {
                         continue;
                     }
                     if connection.is_none() {
@@ -67,13 +115,16 @@ impl PositionSampler {
                             }
                         }
                     } else {
-                        thread::sleep(Duration::from_millis(1000));
+                        thread::sleep(Duration::from_millis(500));
                     }
-                    thread::sleep(Duration::from_millis(500));
                 }
             })?;
 
-        Ok(Self { shared, active })
+        Ok(Self {
+            shared,
+            active,
+            cmd_tx: Some(cmd_tx),
+        })
     }
 
     pub fn set_active(&self, is_active: bool) {
@@ -83,6 +134,12 @@ impl PositionSampler {
     pub fn get_sample(&self) -> Option<PlaybackSample> {
         self.shared.lock().ok()?.take()
     }
+
+    fn send_cmd(&self, cmd: MprisCommand) {
+        if let Some(tx) = &self.cmd_tx {
+            let _ = tx.send(cmd);
+        }
+    }
 }
 
 impl Default for PositionSampler {
@@ -90,130 +147,125 @@ impl Default for PositionSampler {
         Self::spawn().unwrap_or_else(|_| Self {
             shared: Arc::new(Mutex::new(None)),
             active: Arc::new(AtomicBool::new(false)),
+            cmd_tx: None,
         })
     }
 }
 
 #[derive(Default)]
 pub struct Mpris {
-    connection: Option<Connection>,
     pos_sampler: PositionSampler,
 }
 
 impl Mpris {
     pub fn set_playback_active(&self, active: bool) {
         self.pos_sampler.set_active(active);
+        if !active {
+            self.pos_sampler.send_cmd(MprisCommand::ResetPlayer);
+        }
+    }
+
+    pub fn reset_cached_player(&self) {
+        self.pos_sampler.send_cmd(MprisCommand::ResetPlayer);
     }
 
     pub fn get_playback_sample(&self) -> Option<PlaybackSample> {
         self.pos_sampler.get_sample()
     }
-    /// Picks the player a seek should go to: a playing one first, then a
-    /// paused one, then any.
-    pub fn active_player(&mut self) -> Option<String> {
-        let connection = self.connection().ok()?;
-        let names: Vec<String> = connection
-            .call_method(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                Some("org.freedesktop.DBus"),
-                "ListNames",
-                &(),
-            )
-            .ok()?
-            .body()
-            .deserialize()
-            .ok()?;
-        names
-            .into_iter()
-            .filter(|name| name.starts_with(PREFIX))
-            .map(|name| {
-                let rank = match playback_status(connection, &name).as_deref() {
-                    Some("Playing") => 0,
-                    Some("Paused") => 1,
-                    _ => 2,
-                };
-                (rank, name)
-            })
-            .min_by_key(|(rank, _)| *rank)
-            .map(|(_, name)| name)
-    }
 
-    pub fn seek(&mut self, player: &str, offset: Duration, forward: bool) -> Result<()> {
+    /// Dispatches a non-blocking relative seek on the active player.
+    pub fn seek_async(&self, offset: Duration, forward: bool) {
         let micros = offset.as_micros() as i64;
-        let micros = if forward { micros } else { -micros };
-        self.connection()?
-            .call_method(Some(player), PATH, Some(PLAYER), "Seek", &(micros,))?;
-        Ok(())
+        let offset_us = if forward { micros } else { -micros };
+        self.pos_sampler.send_cmd(MprisCommand::Seek { offset_us });
     }
 
+    /// Dispatches a non-blocking absolute position jump on the active player.
     pub fn set_position_micros(&mut self, target_us: u64) -> Result<()> {
-        let Some(player) = self.active_player() else {
-            return Ok(());
-        };
-        let connection = self.connection()?;
-        let mut success = false;
-
-        let meta_reply = connection.call_method(
-            Some(player.as_str()),
-            PATH,
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &(PLAYER, "Metadata"),
-        );
-        if let Ok(reply) = meta_reply
-            && let Ok(meta_val) = reply.body().deserialize::<OwnedValue>()
-        {
-            if let Some(trackid) = parse_trackid(&meta_val) {
-                if connection
-                    .call_method(
-                        Some(player.as_str()),
-                        PATH,
-                        Some(PLAYER),
-                        "SetPosition",
-                        &(trackid, target_us as i64),
-                    )
-                    .is_ok()
-                {
-                    success = true;
-                }
-            }
-        }
-
-        if !success {
-            let pos_val: Result<OwnedValue, _> = connection
-                .call_method(
-                    Some(player.as_str()),
-                    PATH,
-                    Some("org.freedesktop.DBus.Properties"),
-                    "Get",
-                    &(PLAYER, "Position"),
-                )
-                .and_then(|r| r.body().deserialize());
-            if let Ok(pos_val) = pos_val {
-                let curr_pos = match unwrap_variant(&pos_val) {
-                    Value::I64(v) if *v >= 0 => *v as u64,
-                    Value::U64(v) => *v,
-                    _ => 0,
-                };
-                let diff = target_us as i64 - curr_pos as i64;
-                let _ = connection.call_method(
-                    Some(player.as_str()),
-                    PATH,
-                    Some(PLAYER),
-                    "Seek",
-                    &(diff,),
-                );
-            }
-        }
+        self.pos_sampler
+            .send_cmd(MprisCommand::SetPosition(target_us));
         Ok(())
     }
+}
 
-    #[allow(dead_code)]
-    pub fn playback_position_and_length(&mut self) -> Option<(u64, u64)> {
-        let player = self.active_player()?;
-        let connection = self.connection().ok()?;
-        let pos_val: OwnedValue = connection
+fn find_active_player(connection: &Connection) -> Option<String> {
+    let names: Vec<String> = connection
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ListNames",
+            &(),
+        )
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()?;
+    names
+        .into_iter()
+        .filter(|name| name.starts_with(PREFIX))
+        .map(|name| {
+            let rank = match playback_status(connection, &name).as_deref() {
+                Some("Playing") => 0,
+                Some("Paused") => 1,
+                _ => 2,
+            };
+            (rank, name)
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, name)| name)
+}
+
+fn execute_seek(connection: &Connection, state: &mut PositionQueryState, offset_us: i64) {
+    let player = state
+        .cached_player
+        .clone()
+        .or_else(|| find_active_player(connection));
+    let Some(player) = player else {
+        return;
+    };
+    if connection
+        .call_method(Some(player.as_str()), PATH, Some(PLAYER), "Seek", &(offset_us,))
+        .is_err()
+    {
+        state.reset();
+    }
+}
+
+fn execute_set_position(connection: &Connection, state: &mut PositionQueryState, target_us: u64) {
+    let player = state
+        .cached_player
+        .clone()
+        .or_else(|| find_active_player(connection));
+    let Some(player) = player else {
+        return;
+    };
+    let mut success = false;
+    let meta_reply = connection.call_method(
+        Some(player.as_str()),
+        PATH,
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &(PLAYER, "Metadata"),
+    );
+    if let Ok(reply) = meta_reply
+        && let Ok(meta_val) = reply.body().deserialize::<OwnedValue>()
+        && let Some(trackid) = parse_trackid(&meta_val)
+        && connection
+            .call_method(
+                Some(player.as_str()),
+                PATH,
+                Some(PLAYER),
+                "SetPosition",
+                &(trackid, target_us as i64),
+            )
+            .is_ok()
+    {
+        success = true;
+    }
+
+    if !success {
+        let pos_val: Result<OwnedValue, _> = connection
             .call_method(
                 Some(player.as_str()),
                 PATH,
@@ -221,58 +273,24 @@ impl Mpris {
                 "Get",
                 &(PLAYER, "Position"),
             )
-            .ok()?
-            .body()
-            .deserialize()
-            .ok()?;
-        let pos_us = match unwrap_variant(&pos_val) {
-            Value::I64(v) if *v >= 0 => *v as u64,
-            Value::U64(v) => *v,
-            _ => 0,
-        };
-
-        let meta_val: OwnedValue = connection
-            .call_method(
+            .and_then(|r| r.body().deserialize());
+        if let Ok(pos_val) = pos_val {
+            let curr_pos = match unwrap_variant(&pos_val) {
+                Value::I64(v) if *v >= 0 => *v as u64,
+                Value::U64(v) => *v,
+                _ => 0,
+            };
+            let diff = target_us as i64 - curr_pos as i64;
+            let _ = connection.call_method(
                 Some(player.as_str()),
                 PATH,
-                Some("org.freedesktop.DBus.Properties"),
-                "Get",
-                &(PLAYER, "Metadata"),
-            )
-            .ok()?
-            .body()
-            .deserialize()
-            .ok()?;
-        let len_us = parse_length(&meta_val)?;
-        Some((pos_us, len_us))
-    }
-
-    #[allow(dead_code)]
-    pub fn is_playing(&mut self) -> bool {
-        let Ok(connection) = self.connection() else { return false };
-        let Ok(reply) = connection.call_method(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            Some("org.freedesktop.DBus"),
-            "ListNames",
-            &(),
-        ) else { return false };
-        let Ok(names) = reply.body().deserialize::<Vec<String>>() else { return false };
-        names
-            .into_iter()
-            .filter(|name| name.starts_with(PREFIX))
-            .any(|name| playback_status(connection, &name).as_deref() == Some("Playing"))
-    }
-
-    fn connection(&mut self) -> Result<&Connection> {
-        if self.connection.is_none() {
-            self.connection = Some(Builder::session()?.method_timeout(CALL_TIMEOUT).build()?);
+                Some(PLAYER),
+                "Seek",
+                &(diff,),
+            );
         }
-        Ok(self
-            .connection
-            .as_ref()
-            .expect("connection was just created"))
     }
+    state.last_pos = Some(target_us);
 }
 
 fn playback_status(connection: &Connection, name: &str) -> Option<String> {
@@ -308,12 +326,15 @@ pub fn watch_tracks() -> Result<(Receiver<Option<Track>>, UnixStream)> {
         .spawn(move || {
             let mut reported = false;
             loop {
-                if let Err(error) = listen_tracks(&sender, &mut wake_writer) {
-                    if !reported {
-                        eprintln!("t2-touchbar-ultra: track listener: {error:#}");
-                        reported = true;
+                match listen_tracks(&sender, &mut wake_writer) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        if !reported {
+                            eprintln!("t2-touchbar-ultra: track listener: {error:#}");
+                            reported = true;
+                        }
+                        thread::sleep(Duration::from_secs(30));
                     }
-                    thread::sleep(Duration::from_secs(30));
                 }
             }
         })?;
@@ -331,42 +352,71 @@ fn listen_tracks(sender: &Sender<Option<Track>>, wake: &mut UnixStream) -> Resul
         .method_timeout(CALL_TIMEOUT)
         .build()
         .context("connect session bus")?;
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .path(PATH)?
-        .interface("org.freedesktop.DBus.Properties")?
-        .member("PropertiesChanged")?
-        .arg(0, PLAYER)?
-        .build();
-    let iterator = MessageIterator::for_match_rule(rule, &connection, None)?;
+    let props_rule = format!(
+        "type='signal',path='{PATH}',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='{PLAYER}'"
+    );
+    let owner_rule = "type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'";
+    for rule_str in [&props_rule, owner_rule] {
+        let _: () = connection.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "AddMatch",
+            &(rule_str,),
+        )?.body().deserialize()?;
+    }
+    let iterator = MessageIterator::from(&connection);
     let mut players: HashMap<String, PlayerState> = HashMap::new();
     let mut last: Option<Track> = None;
     for message in iterator {
         let message = message?;
-        let Some(name) = message.header().sender().map(ToString::to_string) else {
+        let header = message.header();
+        if header.message_type() != Type::Signal {
             continue;
-        };
-        let Ok((_, changed, _)) = message
-            .body()
-            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
-        else {
-            continue;
-        };
-        let known = players.contains_key(&name);
-        let state = players.entry(name.clone()).or_default();
-        if let Some(status) = changed.get("PlaybackStatus") {
-            state.playing = matches!(&**status, Value::Str(status) if status.as_str() == "Playing");
-        } else if !known {
-            state.playing = playback_status(&connection, &name).as_deref() == Some("Playing");
         }
-        if let Some(metadata) = changed.get("Metadata") {
-            state.track = parse_track(metadata);
+        let member = header.member().map(|m| m.as_str()).unwrap_or("");
+        if member == "NameOwnerChanged" {
+            if let Ok((name, old_owner, new_owner)) = message
+                .body()
+                .deserialize::<(String, String, String)>()
+            {
+                if new_owner.is_empty() {
+                    players.remove(&old_owner);
+                    players.remove(&name);
+                }
+            }
+        } else if member == "PropertiesChanged" {
+            let Some(name) = header.sender().map(ToString::to_string) else {
+                continue;
+            };
+            let Ok((_, changed, _)) = message
+                .body()
+                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+            else {
+                continue;
+            };
+            let known = players.contains_key(&name);
+            let state = players.entry(name.clone()).or_default();
+            if let Some(status) = changed.get("PlaybackStatus") {
+                state.playing = matches!(
+                    unwrap_variant(status),
+                    Value::Str(status) if status.as_str() == "Playing"
+                );
+            } else if !known {
+                state.playing = playback_status(&connection, &name).as_deref() == Some("Playing");
+            }
+            if let Some(metadata) = changed.get("Metadata") {
+                state.track = parse_track(metadata);
+            }
+        } else {
+            continue;
         }
 
         let current = players
-            .values()
-            .find(|p| p.playing && p.track.is_some())
-            .and_then(|p| p.track.clone());
+            .iter()
+            .filter(|(_, p)| p.playing && p.track.is_some())
+            .min_by_key(|(k, _)| *k)
+            .and_then(|(_, p)| p.track.clone());
 
         if last != current {
             last = current.clone();
@@ -453,7 +503,6 @@ pub fn parse_trackid(metadata: &OwnedValue) -> Option<ObjectPath<'_>> {
     None
 }
 
-#[allow(dead_code)]
 pub fn format_duration(seconds: u64) -> String {
     let m = seconds / 60;
     let s = seconds % 60;
@@ -555,19 +604,17 @@ fn query_pos_and_len(conn: &Connection, state: &mut PositionQueryState) -> Optio
         )
         .ok()?;
     let names: Vec<String> = reply.body().deserialize().ok()?;
-    let mut best_player = None;
+    let mut best_player: Option<(String, bool)> = None;
     for name in names.into_iter().filter(|n| n.starts_with(PREFIX)) {
         let status = playback_status(conn, &name);
         if status.as_deref() == Some("Playing") {
-            best_player = Some(name);
+            best_player = Some((name, true));
             break;
         } else if best_player.is_none() && status.as_deref() == Some("Paused") {
-            best_player = Some(name);
+            best_player = Some((name, false));
         }
     }
-    let player = best_player?;
-    let status = playback_status(conn, player.as_str());
-    let is_playing = status.as_deref() == Some("Playing");
+    let (player, is_playing) = best_player?;
 
     let pos_reply = conn
         .call_method(

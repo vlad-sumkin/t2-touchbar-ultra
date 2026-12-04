@@ -67,7 +67,7 @@ pub struct SynthesizedKey {
 }
 
 /// Encoded HID Report `0x53` payload ready to write to `/dev/hidraw*`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaveformReport {
     pub bytes: [u8; 64],
     pub len: usize,
@@ -76,6 +76,50 @@ pub struct WaveformReport {
 impl WaveformReport {
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
+    }
+}
+
+/// Pre-encoded primary + optional delayed stage-2 click waveform.
+#[derive(Clone, Copy, Debug)]
+pub struct PrebakedClick {
+    pub primary: WaveformReport,
+    pub secondary: Option<(WaveformReport, u64)>,
+    pub fallback_firm: bool,
+}
+
+pub const PREBAKED_VARIANTS: usize = 16;
+
+/// Pre-baked O(1) lookup table of mechanical switch waveforms per [`KeyKind`] so keystrokes
+/// perform zero heap allocations and zero floating-point synthesis.
+pub struct PrebakedSwitchBank {
+    slots: [[Option<PrebakedClick>; PREBAKED_VARIANTS]; 5],
+}
+
+impl PrebakedSwitchBank {
+    pub fn new(profile: SwitchProfile, intensity: f32, use_key_acoustics: bool) -> Self {
+        let mut slots = [[None; PREBAKED_VARIANTS]; 5];
+        for (k_idx, kind) in KeyKind::ALL.into_iter().enumerate() {
+            for v in 0..PREBAKED_VARIANTS {
+                // Quasi-random spread over pitch & level jitter variations without correlations.
+                let unit_a = ((v as f64) + 0.5) / (PREBAKED_VARIANTS as f64);
+                let unit_b = ((((v * 7 + 3) % PREBAKED_VARIANTS) as f64) + 0.5)
+                    / (PREBAKED_VARIANTS as f64);
+                slots[k_idx][v] = synthesize_click_with_units(
+                    profile,
+                    kind,
+                    intensity,
+                    use_key_acoustics,
+                    unit_a,
+                    unit_b,
+                );
+            }
+        }
+        Self { slots }
+    }
+
+    pub fn pick(&self, kind: KeyKind, rng_state: &mut u64) -> Option<PrebakedClick> {
+        let idx = (next_u64(rng_state) >> 60) as usize;
+        self.slots[kind.index()][idx]
     }
 }
 
@@ -90,10 +134,6 @@ struct ProfileSpec {
     down_stage2_delay_ms: Option<f64>,
     down_stage2_tones: &'static [HapticTone],
     down_stage2_level: f32,
-    up_base_amp: f64,
-    up_base_dur_ms: f64,
-    up_tones: &'static [HapticTone],
-    up_level: f32,
 }
 
 const fn tone(hz: f64, amp: f64, duration_ms: f64) -> HapticTone {
@@ -122,10 +162,6 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: Some(5.0),
         down_stage2_tones: &[tone(560.0, 0.50, 6.5), tone(1480.0, 0.50, 5.0)],
         down_stage2_level: 0.48,
-        up_base_amp: 0.06,
-        up_base_dur_ms: 2.5,
-        up_tones: &[tone(3180.0, 0.62, 4.0), tone(1680.0, 0.38, 4.5)],
-        up_level: 0.42,
     },
     // 2. Cherry MX Brown — dry tactile notch + balanced bottom-out
     ProfileSpec {
@@ -143,10 +179,6 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: Some(4.5),
         down_stage2_tones: &[tone(680.0, 0.60, 6.5), tone(1120.0, 0.40, 4.5)],
         down_stage2_level: 0.40,
-        up_base_amp: 0.05,
-        up_base_dur_ms: 3.0,
-        up_tones: &[tone(1240.0, 0.58, 4.0), tone(620.0, 0.42, 4.5)],
-        up_level: 0.34,
     },
     // 3. Cherry MX Red — smooth linear travel with soft low-mid bottom-out
     ProfileSpec {
@@ -164,10 +196,6 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: None,
         down_stage2_tones: &[],
         down_stage2_level: 0.0,
-        up_base_amp: 0.04,
-        up_base_dur_ms: 3.0,
-        up_tones: &[tone(740.0, 0.65, 4.0), tone(410.0, 0.35, 4.5)],
-        up_level: 0.26,
     },
     // 4. Holy Panda — punchy, hollow woody pop + warm thock
     ProfileSpec {
@@ -185,10 +213,6 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: Some(5.5),
         down_stage2_tones: &[tone(520.0, 0.62, 9.0), tone(780.0, 0.38, 6.0)],
         down_stage2_level: 0.56,
-        up_base_amp: 0.10,
-        up_base_dur_ms: 4.0,
-        up_tones: &[tone(820.0, 0.58, 5.5), tone(440.0, 0.42, 6.5)],
-        up_level: 0.44,
     },
     // 5. Topre 45g — deepest muted rubber-dome electrostatic thock
     ProfileSpec {
@@ -206,10 +230,6 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: None,
         down_stage2_tones: &[],
         down_stage2_level: 0.0,
-        up_base_amp: 0.08,
-        up_base_dur_ms: 5.0,
-        up_tones: &[tone(260.0, 0.65, 7.5), tone(380.0, 0.35, 6.0)],
-        up_level: 0.34,
     },
     // 6. IBM Model M — loud buckling-spring snap + metallic spring ping
     ProfileSpec {
@@ -227,10 +247,6 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: Some(6.5),
         down_stage2_tones: &[tone(2740.0, 0.55, 22.0), tone(3951.0, 0.45, 18.0)],
         down_stage2_level: 0.72,
-        up_base_amp: 0.10,
-        up_base_dur_ms: 3.0,
-        up_tones: &[tone(2520.0, 0.58, 5.5), tone(1320.0, 0.42, 5.5)],
-        up_level: 0.52,
     },
     // 7. Gateron Oil King — factory-lubed creamy, marbly deep linear
     ProfileSpec {
@@ -248,14 +264,28 @@ const PROFILES: &[ProfileSpec] = &[
         down_stage2_delay_ms: None,
         down_stage2_tones: &[],
         down_stage2_level: 0.0,
-        up_base_amp: 0.07,
-        up_base_dur_ms: 4.0,
-        up_tones: &[tone(510.0, 0.58, 5.5), tone(320.0, 0.42, 6.0)],
-        up_level: 0.32,
     },
 ];
 
 impl KeyKind {
+    pub const ALL: [Self; 5] = [
+        Self::Alpha,
+        Self::Spacebar,
+        Self::Enter,
+        Self::Backspace,
+        Self::Modifier,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Alpha => 0,
+            Self::Spacebar => 1,
+            Self::Enter => 2,
+            Self::Backspace => 3,
+            Self::Modifier => 4,
+        }
+    }
+
     pub fn from_evdev(key_code: u32) -> Self {
         if key_code == Key::Space as u32 {
             Self::Spacebar
@@ -375,111 +405,183 @@ impl SwitchProfile {
     }
 
     /// Synthesizes primary (and optional delayed stage-2) bursts with organic jitter.
-    /// `rng_state` is updated in-place via splitmix/xorshift to avoid external dependencies.
+    /// `rng_state` is updated in-place via xorshift to avoid external dependencies.
     pub fn synthesize(
         self,
         key_kind: KeyKind,
-        is_key_down: bool,
         use_key_acoustics: bool,
         rng_state: &mut u64,
     ) -> SynthesizedKey {
         let spec = self.spec();
-        let pitch_jitter = next_unit(rng_state) * 0.08 + 0.96; // 0.96..=1.04
-        let level_jitter = (next_unit(rng_state) as f32) * 0.10 + 0.95; // 0.95..=1.05
+        let unit_a = next_unit(rng_state);
+        let unit_b = next_unit(rng_state);
+        let (pitch_mult, level_mult, dur_mult) =
+            acoustic_multipliers(key_kind, use_key_acoustics, unit_a, unit_b);
 
-        let pitch_mult = if use_key_acoustics {
-            key_kind.pitch_multiplier()
-        } else {
-            1.0
-        } * pitch_jitter;
-        let level_mult = if use_key_acoustics {
-            key_kind.level_multiplier()
-        } else {
-            1.0
-        } * level_jitter;
-        let dur_mult = if use_key_acoustics {
-            key_kind.duration_multiplier()
-        } else {
-            1.0
+        let scaled_tones = spec
+            .down_tones
+            .iter()
+            .map(|t| HapticTone {
+                hz: t.hz * pitch_mult,
+                amp: t.amp,
+                duration_ms: t.duration_ms * dur_mult,
+                delay_ms: t.delay_ms,
+            })
+            .collect();
+        let primary = HapticBurst {
+            base_gaussian_amp: spec.down_base_amp,
+            base_duration_ms: spec.down_base_dur_ms * dur_mult,
+            level: (spec.down_level * level_mult).min(1.0),
+            tones: scaled_tones,
         };
 
-        if is_key_down {
-            let scaled_tones = spec
-                .down_tones
-                .iter()
-                .map(|t| HapticTone {
-                    hz: t.hz * pitch_mult,
-                    amp: t.amp,
-                    duration_ms: t.duration_ms * dur_mult,
-                    delay_ms: t.delay_ms,
-                })
-                .collect();
-            let primary = HapticBurst {
-                base_gaussian_amp: spec.down_base_amp,
-                base_duration_ms: spec.down_base_dur_ms * dur_mult,
-                level: (spec.down_level * level_mult).min(1.0),
-                tones: scaled_tones,
-            };
+        let secondary = spec
+            .down_stage2_delay_ms
+            .filter(|_| !spec.down_stage2_tones.is_empty())
+            .map(|delay_ms| {
+                let s2_tones = spec
+                    .down_stage2_tones
+                    .iter()
+                    .map(|t| HapticTone {
+                        hz: t.hz * pitch_mult,
+                        amp: t.amp,
+                        duration_ms: t.duration_ms * dur_mult,
+                        delay_ms: t.delay_ms,
+                    })
+                    .collect();
+                let s2_burst = HapticBurst {
+                    base_gaussian_amp: 0.0,
+                    base_duration_ms: 4.0,
+                    level: (spec.down_stage2_level * level_mult).min(1.0),
+                    tones: s2_tones,
+                };
+                (s2_burst, (delay_ms * 1000.0).round() as u64)
+            });
 
-            let secondary = spec
-                .down_stage2_delay_ms
-                .filter(|_| !spec.down_stage2_tones.is_empty())
-                .map(|delay_ms| {
-                    let s2_tones = spec
-                        .down_stage2_tones
-                        .iter()
-                        .map(|t| HapticTone {
-                            hz: t.hz * pitch_mult,
-                            amp: t.amp,
-                            duration_ms: t.duration_ms * dur_mult,
-                            delay_ms: t.delay_ms,
-                        })
-                        .collect();
-                    let s2_burst = HapticBurst {
-                        base_gaussian_amp: 0.0,
-                        base_duration_ms: 4.0,
-                        level: (spec.down_stage2_level * level_mult).min(1.0),
-                        tones: s2_tones,
-                    };
-                    (s2_burst, (delay_ms * 1000.0).round() as u64)
-                });
-
-            SynthesizedKey { primary, secondary }
-        } else {
-            let scaled_up = spec
-                .up_tones
-                .iter()
-                .map(|t| HapticTone {
-                    hz: t.hz * pitch_mult,
-                    amp: t.amp,
-                    duration_ms: t.duration_ms * dur_mult,
-                    delay_ms: t.delay_ms,
-                })
-                .collect();
-            let primary = HapticBurst {
-                base_gaussian_amp: spec.up_base_amp,
-                base_duration_ms: spec.up_base_dur_ms * dur_mult,
-                level: (spec.up_level * level_mult).min(1.0),
-                tones: scaled_up,
-            };
-            SynthesizedKey {
-                primary,
-                secondary: None,
-            }
-        }
+        SynthesizedKey { primary, secondary }
     }
+}
+
+fn acoustic_multipliers(
+    key_kind: KeyKind,
+    use_key_acoustics: bool,
+    unit_a: f64,
+    unit_b: f64,
+) -> (f64, f32, f64) {
+    let pitch_jitter = unit_a * 0.08 + 0.96; // 0.96..=1.04
+    let level_jitter = (unit_b as f32) * 0.10 + 0.95; // 0.95..=1.05
+    let pitch_mult = if use_key_acoustics {
+        key_kind.pitch_multiplier()
+    } else {
+        1.0
+    } * pitch_jitter;
+    let level_mult = if use_key_acoustics {
+        key_kind.level_multiplier()
+    } else {
+        1.0
+    } * level_jitter;
+    let dur_mult = if use_key_acoustics {
+        key_kind.duration_multiplier()
+    } else {
+        1.0
+    };
+    (pitch_mult, level_mult, dur_mult)
+}
+
+/// Zero-allocation click synthesizer used both by [`PrebakedSwitchBank`] and live switch previews.
+pub fn synthesize_click_reports(
+    profile: SwitchProfile,
+    key_kind: KeyKind,
+    master_intensity: f32,
+    use_key_acoustics: bool,
+    rng_state: &mut u64,
+) -> Option<PrebakedClick> {
+    let unit_a = next_unit(rng_state);
+    let unit_b = next_unit(rng_state);
+    synthesize_click_with_units(
+        profile,
+        key_kind,
+        master_intensity,
+        use_key_acoustics,
+        unit_a,
+        unit_b,
+    )
+}
+
+fn synthesize_click_with_units(
+    profile: SwitchProfile,
+    key_kind: KeyKind,
+    master_intensity: f32,
+    use_key_acoustics: bool,
+    unit_a: f64,
+    unit_b: f64,
+) -> Option<PrebakedClick> {
+    let spec = profile.spec();
+    let (pitch_mult, level_mult, dur_mult) =
+        acoustic_multipliers(key_kind, use_key_acoustics, unit_a, unit_b);
+    let primary_level = (spec.down_level * level_mult).min(1.0);
+    let primary = encode_report_53_scaled(
+        spec.down_base_amp,
+        spec.down_base_dur_ms * dur_mult,
+        primary_level,
+        spec.down_tones,
+        pitch_mult,
+        dur_mult,
+        master_intensity,
+    )?;
+    let secondary = spec
+        .down_stage2_delay_ms
+        .filter(|_| !spec.down_stage2_tones.is_empty())
+        .and_then(|delay_ms| {
+            let s2_level = (spec.down_stage2_level * level_mult).min(1.0);
+            encode_report_53_scaled(
+                0.0,
+                4.0,
+                s2_level,
+                spec.down_stage2_tones,
+                pitch_mult,
+                dur_mult,
+                master_intensity,
+            )
+            .map(|rep| (rep, (delay_ms * 1000.0).round() as u64))
+        });
+    Some(PrebakedClick {
+        primary,
+        secondary,
+        fallback_firm: (primary_level * master_intensity) >= 0.72,
+    })
 }
 
 /// Encodes a `HapticBurst` into HID Report `0x53` bytes for the T2 trackpad actuator.
 /// Returns `None` if `master_intensity` / effective amplitudes are effectively silent.
 pub fn encode_report_53(burst: &HapticBurst, master_intensity: f32) -> Option<WaveformReport> {
-    let clamped_level = (burst.level * master_intensity).clamp(0.0, 1.0) as f64;
-    if clamped_level <= 0.005 || (burst.tones.is_empty() && burst.base_gaussian_amp <= 0.0) {
+    encode_report_53_scaled(
+        burst.base_gaussian_amp,
+        burst.base_duration_ms,
+        burst.level,
+        &burst.tones,
+        1.0,
+        1.0,
+        master_intensity,
+    )
+}
+
+fn encode_report_53_scaled(
+    base_gaussian_amp: f64,
+    base_duration_ms: f64,
+    level: f32,
+    tones: &[HapticTone],
+    pitch_mult: f64,
+    dur_mult: f64,
+    master_intensity: f32,
+) -> Option<WaveformReport> {
+    let clamped_level = (level * master_intensity).clamp(0.0, 1.0) as f64;
+    if clamped_level <= 0.005 || (tones.is_empty() && base_gaussian_amp <= 0.0) {
         return None;
     }
 
-    let base_norm = burst.base_gaussian_amp.clamp(0.0, 0.6);
-    let tone_sum: f64 = burst.tones.iter().map(|t| t.amp.max(0.0)).sum();
+    let base_norm = base_gaussian_amp.clamp(0.0, 0.6);
+    let tone_sum: f64 = tones.iter().map(|t| t.amp.max(0.0)).sum();
     let total_norm = (tone_sum + base_norm).max(0.0001);
     let tone_scale = if total_norm > 1.0 {
         (1.0 - base_norm) / tone_sum.max(0.0001)
@@ -490,7 +592,7 @@ pub fn encode_report_53(burst: &HapticBurst, master_intensity: f32) -> Option<Wa
     let scale_amp = f64::from(ACTUATOR_AMP_MAX) * clamped_level;
     let mut base_amp = (base_norm * scale_amp).round().clamp(0.0, f64::from(ACTUATOR_AMP_MAX)) as u8;
     let mut wave_type = if base_amp > 0 { WAVE_GAUSSIAN } else { WAVE_NONE };
-    let base_dur = encode_duration_ms(burst.base_duration_ms.max(MIN_DURATION_MS));
+    let base_dur = encode_duration_ms(base_duration_ms.max(MIN_DURATION_MS));
 
     let mut bytes = [0u8; 64];
     bytes[0] = ACTUATOR_REPORT_ID;
@@ -498,7 +600,7 @@ pub fn encode_report_53(burst: &HapticBurst, master_intensity: f32) -> Option<Wa
     let mut tone_count = 0usize;
     let mut remaining_amp = ACTUATOR_AMP_MAX.saturating_sub(base_amp);
 
-    for tone in burst.tones.iter().take(12) {
+    for tone in tones.iter().take(12) {
         let raw_amp = (tone.amp.max(0.0) * tone_scale * scale_amp).round();
         let mut t_amp = raw_amp.clamp(0.0, f64::from(ACTUATOR_AMP_MAX)) as u8;
         if t_amp == 0 {
@@ -516,8 +618,8 @@ pub fn encode_report_53(burst: &HapticBurst, master_intensity: f32) -> Option<Wa
         bytes[offset] = TONE_SINE;
         bytes[offset + 1] = t_amp;
         bytes[offset + 2] = encode_duration_ms(tone.delay_ms.max(0.0));
-        bytes[offset + 3] = encode_duration_ms(tone.duration_ms.max(MIN_DURATION_MS));
-        bytes[offset + 4] = encode_freq_hz(tone.hz);
+        bytes[offset + 3] = encode_duration_ms((tone.duration_ms * dur_mult).max(MIN_DURATION_MS));
+        bytes[offset + 4] = encode_freq_hz(tone.hz * pitch_mult);
         tone_count += 1;
     }
 
@@ -554,7 +656,7 @@ fn encode_freq_hz(hz: f64) -> u8 {
     ((clamped_hz / 1000.0) * 64.0).round().clamp(1.0, 255.0) as u8
 }
 
-fn next_unit(state: &mut u64) -> f64 {
+fn next_u64(state: &mut u64) -> u64 {
     if *state == 0 {
         *state = 0x9e37_79b9_7f4a_7c15;
     }
@@ -563,6 +665,11 @@ fn next_unit(state: &mut u64) -> f64 {
     x ^= x >> 7;
     x ^= x << 17;
     *state = x;
+    x
+}
+
+fn next_unit(state: &mut u64) -> f64 {
+    let x = next_u64(state);
     ((x >> 11) as f64) / ((1u64 << 53) as f64)
 }
 
@@ -599,43 +706,41 @@ mod tests {
         let mut rng = 0x1234_5678_9abc_def0;
         for &id in SwitchProfile::ALL_IDS {
             let profile = SwitchProfile::parse(id).unwrap();
-            for kind in [
-                KeyKind::Alpha,
-                KeyKind::Spacebar,
-                KeyKind::Enter,
-                KeyKind::Backspace,
-                KeyKind::Modifier,
-            ] {
-                for down in [true, false] {
-                    let synth = profile.synthesize(kind, down, true, &mut rng);
-                    let rep1 = encode_report_53(&synth.primary, 1.0)
-                        .expect("primary waveform at full intensity should be non-empty");
-                    assert_eq!(rep1.bytes[0], ACTUATOR_REPORT_ID);
-                    assert!(rep1.len <= 64);
+            let bank = PrebakedSwitchBank::new(profile, 1.0, true);
+            for kind in KeyKind::ALL {
+                let synth = profile.synthesize(kind, true, &mut rng);
+                let rep1 = encode_report_53(&synth.primary, 1.0)
+                    .expect("primary waveform at full intensity should be non-empty");
+                assert_eq!(rep1.bytes[0], ACTUATOR_REPORT_ID);
+                assert!(rep1.len <= 64);
 
-                    let total_amp: u16 = u16::from(rep1.bytes[2])
-                        + rep1.as_bytes()[4..]
+                let total_amp: u16 = u16::from(rep1.bytes[2])
+                    + rep1.as_bytes()[4..]
+                        .chunks_exact(5)
+                        .map(|c| u16::from(c[1]))
+                        .sum::<u16>();
+                assert!(
+                    total_amp <= u16::from(ACTUATOR_AMP_MAX),
+                    "profile {id} total amp {total_amp} exceeds {}",
+                    ACTUATOR_AMP_MAX
+                );
+
+                if let Some((sec, _delay_us)) = synth.secondary {
+                    let rep2 = encode_report_53(&sec, 1.0)
+                        .expect("secondary waveform should be non-empty");
+                    assert_eq!(rep2.bytes[0], ACTUATOR_REPORT_ID);
+                    let s2_amp: u16 = u16::from(rep2.bytes[2])
+                        + rep2.as_bytes()[4..]
                             .chunks_exact(5)
                             .map(|c| u16::from(c[1]))
                             .sum::<u16>();
-                    assert!(
-                        total_amp <= u16::from(ACTUATOR_AMP_MAX),
-                        "profile {id} total amp {total_amp} exceeds {}",
-                        ACTUATOR_AMP_MAX
-                    );
-
-                    if let Some((sec, _delay_us)) = synth.secondary {
-                        let rep2 = encode_report_53(&sec, 1.0)
-                            .expect("secondary waveform should be non-empty");
-                        assert_eq!(rep2.bytes[0], ACTUATOR_REPORT_ID);
-                        let s2_amp: u16 = u16::from(rep2.bytes[2])
-                            + rep2.as_bytes()[4..]
-                                .chunks_exact(5)
-                                .map(|c| u16::from(c[1]))
-                                .sum::<u16>();
-                        assert!(s2_amp <= u16::from(ACTUATOR_AMP_MAX));
-                    }
+                    assert!(s2_amp <= u16::from(ACTUATOR_AMP_MAX));
                 }
+
+                let picked = bank
+                    .pick(kind, &mut rng)
+                    .expect("prebaked bank should produce waveform at full intensity");
+                assert_eq!(picked.primary.bytes[0], ACTUATOR_REPORT_ID);
             }
         }
     }
@@ -643,7 +748,9 @@ mod tests {
     #[test]
     fn zero_intensity_produces_no_report() {
         let mut rng = 42;
-        let synth = SwitchProfile::CherryMxBlue.synthesize(KeyKind::Alpha, true, true, &mut rng);
+        let synth = SwitchProfile::CherryMxBlue.synthesize(KeyKind::Alpha, true, &mut rng);
         assert!(encode_report_53(&synth.primary, 0.0).is_none());
+        let bank = PrebakedSwitchBank::new(SwitchProfile::CherryMxBlue, 0.0, true);
+        assert!(bank.pick(KeyKind::Alpha, &mut rng).is_none());
     }
 }

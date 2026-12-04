@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path as FsPath, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use ab_glyph::{Font, FontVec, OutlineCurve, VariableFont};
@@ -24,8 +24,7 @@ pub enum Action {
     Custom(usize),
     /// Index into predictive word suggestions.
     Suggestion(usize),
-    /// Non-clickable context line preview capsule.
-    Preview,
+    CopySelected,
     ColorPicker,
     ColorCopy,
     OpenColorPicker,
@@ -50,7 +49,6 @@ enum Glyph {
     #[allow(dead_code)]
     Dynamic(String),
     Clipboard(String),
-    Preview { text: String, cursor_pos: usize, prefix_len: usize },
     Suggestion { text: String, match_len: usize, is_typo_fix: bool },
     Icon(Icon),
     Svg(Arc<Pixmap>),
@@ -189,21 +187,31 @@ pub fn render_svg_to_pixmap(svg_bytes: &[u8], max_w: u32, max_h: u32) -> Option<
     Some(pixmap)
 }
 
+const MAX_ICON_CACHE_ENTRIES: usize = 256;
+const MAX_EMOJI_CACHE_ENTRIES: usize = 256;
+const MAX_MARQUEE_CHARS: usize = 256;
+
 type SvgCache = Mutex<Option<HashMap<(String, u32, u32), Option<Arc<Pixmap>>>>>;
 static SVG_CACHE: SvgCache = Mutex::new(None);
 
 pub fn load_icon_svg(name: &str, max_w: u32, max_h: u32) -> Option<Arc<Pixmap>> {
     let key = (name.to_lowercase(), max_w, max_h);
-    let mut guard = SVG_CACHE.lock().unwrap();
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(cached) = cache.get(&key) {
-        return cached.clone();
+    {
+        let guard = SVG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref().and_then(|c| c.get(&key)) {
+            return cached.clone();
+        }
     }
     let loaded = (|| {
         let path = find_icon_svg(name)?;
         let data = fs::read(&path).ok()?;
         render_svg_to_pixmap(&data, max_w, max_h).map(Arc::new)
     })();
+    let mut guard = SVG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if cache.len() >= MAX_ICON_CACHE_ENTRIES {
+        cache.clear();
+    }
     cache.insert(key, loaded.clone());
     loaded
 }
@@ -307,10 +315,11 @@ static IMAGE_CACHE: ImageCache = Mutex::new(None);
 
 pub fn load_app_icon(name_or_path: &str, max_w: u32, max_h: u32) -> Option<Arc<Pixmap>> {
     let key = (name_or_path.to_lowercase(), max_w, max_h);
-    let mut guard = IMAGE_CACHE.lock().unwrap();
-    let cache = guard.get_or_insert_with(HashMap::new);
-    if let Some(cached) = cache.get(&key) {
-        return cached.clone();
+    {
+        let guard = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref().and_then(|c| c.get(&key)) {
+            return cached.clone();
+        }
     }
 
     let loaded = (|| {
@@ -318,76 +327,78 @@ pub fn load_app_icon(name_or_path: &str, max_w: u32, max_h: u32) -> Option<Arc<P
         load_image_file_to_pixmap(&path, max_w, max_h).map(Arc::new)
     })();
 
+    let mut guard = IMAGE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    if cache.len() >= MAX_ICON_CACHE_ENTRIES {
+        cache.clear();
+    }
     cache.insert(key, loaded.clone());
     loaded
 }
 
-static DESKTOP_ICON_CACHE: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static DESKTOP_ICON_CACHE: OnceLock<HashMap<String, String>> = OnceLock::new();
 
-pub fn get_desktop_entry_icons() -> HashMap<String, String> {
-    let mut guard = DESKTOP_ICON_CACHE.lock().unwrap();
-    if let Some(map) = guard.as_ref() {
-        return map.clone();
-    }
-    let mut map = HashMap::new();
-    let mut dirs = vec![
-        PathBuf::from("/usr/share/applications"),
-        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-    ];
-    if let Some(home) = std::env::var_os("HOME") {
-        let p = PathBuf::from(home);
-        dirs.push(p.join(".local/share/applications"));
-        dirs.push(p.join(".local/share/flatpak/exports/share/applications"));
-    }
-
-    for dir in dirs {
-        if !dir.is_dir() {
-            continue;
+pub fn get_desktop_entry_icons() -> &'static HashMap<String, String> {
+    DESKTOP_ICON_CACHE.get_or_init(|| {
+        let mut map = HashMap::new();
+        let mut dirs = vec![
+            PathBuf::from("/usr/share/applications"),
+            PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home);
+            dirs.push(p.join(".local/share/applications"));
+            dirs.push(p.join(".local/share/flatpak/exports/share/applications"));
         }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+
+        for dir in dirs {
+            if !dir.is_dir() {
                 continue;
             }
-            let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            let key = file_stem.to_lowercase();
-
-            let Ok(content) = fs::read_to_string(&path) else {
+            let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
             };
-
-            let mut icon_val = None;
-            let mut wm_class = None;
-            for line in content.lines() {
-                let line = line.trim();
-                if line.starts_with('[') && line != "[Desktop Entry]" {
-                    break;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
                 }
-                if let Some(val) = line.strip_prefix("Icon=")
-                    && icon_val.is_none()
-                {
-                    icon_val = Some(val.trim().to_string());
-                } else if let Some(val) = line.strip_prefix("StartupWMClass=")
-                    && wm_class.is_none()
-                {
-                    wm_class = Some(val.trim().to_string());
-                }
-            }
+                let file_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                let key = file_stem.to_lowercase();
 
-            if let Some(icon) = icon_val {
-                map.entry(key).or_insert_with(|| icon.clone());
-                if let Some(wm) = wm_class {
-                    map.entry(wm.to_lowercase()).or_insert_with(|| icon);
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+
+                let mut icon_val = None;
+                let mut wm_class = None;
+                for line in content.lines() {
+                    let line = line.trim();
+                    if line.starts_with('[') && line != "[Desktop Entry]" {
+                        break;
+                    }
+                    if let Some(val) = line.strip_prefix("Icon=")
+                        && icon_val.is_none()
+                    {
+                        icon_val = Some(val.trim().to_string());
+                    } else if let Some(val) = line.strip_prefix("StartupWMClass=")
+                        && wm_class.is_none()
+                    {
+                        wm_class = Some(val.trim().to_string());
+                    }
+                }
+
+                if let Some(icon) = icon_val {
+                    map.entry(key).or_insert_with(|| icon.clone());
+                    if let Some(wm) = wm_class {
+                        map.entry(wm.to_lowercase()).or_insert_with(|| icon);
+                    }
                 }
             }
         }
-    }
 
-    *guard = Some(map.clone());
-    map
+        map
+    })
 }
 
 pub fn resolve_custom_icon(label: &str, configured_icon: Option<&str>) -> Option<Icon> {
@@ -416,6 +427,7 @@ pub fn resolve_custom_icon(label: &str, configured_icon: Option<&str>) -> Option
         "cpu" | "processor" => Some(Icon::Cpu),
         "temp" | "temperature" | "thermometer" => Some(Icon::Temperature),
         "window" | "app" => Some(Icon::Window),
+        "copy" => Some(Icon::Copy),
         _ => None,
     }
 }
@@ -592,6 +604,7 @@ pub enum Icon {
     Music,
     Search,
     Plug,
+    Copy,
     Battery(u32),
     BatteryCharging,
 }
@@ -708,8 +721,8 @@ impl Layout {
         // Media cell width used as standard key width so custom keys have the
         // exact same width and inner padding as media keys.
         let media_cell = {
-            let m_count = if physical_escape { 11 } else { 12 };
-            let m_groups = 4;
+            let m_count = 11u16;
+            let m_groups = 4u16;
             let m_spacing = KEY_GAP * (m_count - m_groups) + GROUP_GAP * (m_groups - 1);
             let m_usable = width.saturating_sub(start + KEY_GAP + m_spacing);
             m_usable / m_count
@@ -750,8 +763,8 @@ impl Layout {
                 })
                 .collect();
 
-            let total_raw: u16 = items.iter().map(|(_, w)| *w).sum();
-            let button_widths: Vec<u16> = if total_raw <= avail_w {
+            let total_raw: u32 = items.iter().map(|(_, w)| u32::from(*w)).sum();
+            let button_widths: Vec<u16> = if total_raw <= u32::from(avail_w) {
                 items.iter().map(|(_, w)| *w).collect()
             } else {
                 let sum_w = total_raw as f32;
@@ -812,8 +825,8 @@ impl Layout {
         candidates: &[String],
         typed_prefix: &str,
         physical_escape: bool,
-        input_preview: Option<(&str, usize, usize)>,
         clipboard_items: &[String],
+        has_selection: bool,
     ) -> Self {
         let mut buttons = Vec::new();
         let mut start = KEY_GAP;
@@ -839,39 +852,25 @@ impl Layout {
             start = right + GROUP_GAP;
         }
 
-        // Left section: macOS-style sentence/line preview capsule
-        if let Some((line, cursor_pos, prefix_len)) = input_preview {
-            let preview_w = (width / 4).clamp(380, 580);
-            let right = start + preview_w;
-            buttons.push(Button {
-                left: start,
-                right,
-                glyph: Glyph::Preview {
-                    text: line.to_string(),
-                    cursor_pos,
-                    prefix_len,
-                },
-                action: Action::Preview,
-            });
-            start = right + GROUP_GAP;
-        }
-
         let btn_w = 54u16;
         let right_limit = width.saturating_sub(KEY_GAP);
         let emoji_left = right_limit.saturating_sub(btn_w);
         let palette_right = emoji_left.saturating_sub(KEY_GAP);
         let palette_left = palette_right.saturating_sub(btn_w);
+        let copy_right = palette_left.saturating_sub(KEY_GAP);
+        let copy_left = copy_right.saturating_sub(btn_w);
+        let tools_left = if has_selection { copy_left } else { palette_left };
 
         if candidates.is_empty() && typed_prefix.is_empty() && !clipboard_items.is_empty() {
             let n = clipboard_items.len().min(4);
-            let avail_w = palette_left.saturating_sub(start + GROUP_GAP);
+            let avail_w = tools_left.saturating_sub(start + KEY_GAP);
             let total_gaps = KEY_GAP * (n as u16 - 1);
             let cell_w = avail_w.saturating_sub(total_gaps) / n as u16;
 
             for (i, clip_text) in clipboard_items.iter().take(n).enumerate() {
                 let left = start + (i as u16) * (cell_w + KEY_GAP);
                 let right = if i == n - 1 {
-                    palette_left.saturating_sub(KEY_GAP)
+                    tools_left.saturating_sub(KEY_GAP)
                 } else {
                     left + cell_w
                 };
@@ -884,7 +883,7 @@ impl Layout {
             }
         } else if !candidates.is_empty() {
             let n = candidates.len().clamp(1, 5);
-            let avail_w = palette_left.saturating_sub(start + GROUP_GAP);
+            let avail_w = tools_left.saturating_sub(start + KEY_GAP);
             let total_gaps = KEY_GAP * (n as u16 - 1);
             let cell_w = avail_w.saturating_sub(total_gaps) / n as u16;
 
@@ -893,7 +892,7 @@ impl Layout {
             for (i, word) in candidates.iter().take(n).enumerate() {
                 let left = start + (i as u16) * (cell_w + KEY_GAP);
                 let right = if i == n - 1 {
-                    palette_left.saturating_sub(KEY_GAP)
+                    tools_left.saturating_sub(KEY_GAP)
                 } else {
                     left + cell_w
                 };
@@ -909,6 +908,15 @@ impl Layout {
                     action: Action::Suggestion(i),
                 });
             }
+        }
+
+        if has_selection {
+            buttons.push(Button {
+                left: copy_left,
+                right: copy_right,
+                glyph: Glyph::Icon(Icon::Copy),
+                action: Action::CopySelected,
+            });
         }
 
         buttons.push(Button {
@@ -1008,7 +1016,13 @@ impl Layout {
 
         let filter_w = 110u16;
         let right = start + filter_w;
-        let filter_label = if show_all { "Все" } else { "Текущий" };
+        let ru = status::is_russian_locale();
+        let filter_label = match (show_all, ru) {
+            (true, true) => "Все",
+            (false, true) => "Текущий",
+            (true, false) => "All",
+            (false, false) => "Current",
+        };
         buttons.push(Button {
             left: start,
             right,
@@ -1053,8 +1067,8 @@ impl Layout {
             buttons.push(Button {
                 left: start,
                 right,
-                glyph: Glyph::Text("Нет окон"),
-                action: Action::Preview,
+                glyph: Glyph::Text(if ru { "Нет окон" } else { "No windows" }),
+                action: Action::WindowSwitcher,
             });
             return Self { buttons };
         }
@@ -1265,10 +1279,8 @@ pub fn is_emoji_char(c: char) -> bool {
         | 0x2600..=0x27BF
         | 0x2300..=0x23FF
         | 0x2B00..=0x2BFF
-        | 0x2000..=0x206F
         | 0x2190..=0x21FF
         | 0x2900..=0x297F
-        | 0x3000..=0x303F
         | 0x3200..=0x32FF
     )
 }
@@ -1317,12 +1329,24 @@ fn load_emoji_face() -> Option<freetype::Face> {
     None
 }
 
-type EmojiCache = RefCell<HashMap<char, (Pixmap, f32, f32, f32)>>;
+type EmojiEntry = (Arc<Pixmap>, f32, f32, f32);
+type EmojiCache = RefCell<HashMap<char, Option<EmojiEntry>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarqueeKind {
+    Media,
+    Window,
+    WordDefinition,
+}
 
 struct MarqueeCache {
+    kind: MarqueeKind,
     text: String,
     size: f32,
+    baseline_y: i32,
     color_rgb: (u8, u8, u8),
+    sep_rgb: (u8, u8, u8),
+    accent_rgb: (u8, u8, u8),
     pixmap: Pixmap,
     loop_dist: f32,
     start_ms: u64,
@@ -1347,8 +1371,55 @@ struct IdleBaseKey {
     brightness: Option<u32>,
     sound_brt_idx: usize,
     keyboard_layout: Option<String>,
+    has_selection: bool,
     level: u32,
     shift: (i32, i32),
+}
+
+impl IdleBaseKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        has_esc: bool,
+        active_esc: bool,
+        has_media_capsule: bool,
+        clock_data: &status::ClockWidgetData,
+        clock_idx: usize,
+        battery: Option<status::BatteryStatus>,
+        battery_idx: usize,
+        cpu_percent: Option<u32>,
+        ram_percent: Option<u32>,
+        cpu_temp: Option<u32>,
+        sysmon_idx: usize,
+        volume: Option<(u32, bool)>,
+        brightness: Option<u32>,
+        sound_brt_idx: usize,
+        keyboard_layout: Option<&str>,
+        has_selection: bool,
+        level: u32,
+        shift: (i32, i32),
+    ) -> bool {
+        self.has_esc == has_esc
+            && self.active_esc == active_esc
+            && self.has_media_capsule == has_media_capsule
+            && self.clock_idx == clock_idx
+            && self.battery == battery
+            && self.battery_idx == battery_idx
+            && self.cpu_percent == cpu_percent
+            && self.ram_percent == ram_percent
+            && self.cpu_temp == cpu_temp
+            && self.sysmon_idx == sysmon_idx
+            && self.volume == volume
+            && self.brightness == brightness
+            && self.sound_brt_idx == sound_brt_idx
+            && self.has_selection == has_selection
+            && self.level == level
+            && self.shift == shift
+            && self.keyboard_layout.as_deref() == keyboard_layout
+            && self.clock_time == clock_data.time
+            && self.clock_weekday == clock_data.weekday
+            && self.clock_date == clock_data.date
+    }
 }
 
 struct IdleBaseCache {
@@ -1356,14 +1427,8 @@ struct IdleBaseCache {
     pixmap: Pixmap,
     left_limit: f32,
     right_limit: f32,
-}
-
-#[allow(dead_code)]
-#[derive(Clone)]
-pub enum CenterIcon {
-    Icon(Icon),
-    Svg(Arc<Pixmap>),
-    None,
+    status_copy_button: Option<(f32, f32)>,
+    status_keyboard_button: Option<(f32, f32)>,
 }
 
 pub struct Canvas {
@@ -1373,12 +1438,13 @@ pub struct Canvas {
     pixmap: Pixmap,
     font: FontVec,
     fallback_fonts: Vec<FontVec>,
+    cap_height_per_em: f32,
     emoji_face: Option<freetype::Face>,
     emoji_cache: EmojiCache,
     marquee_cache: Option<MarqueeCache>,
-    #[allow(dead_code)]
-    cached_win_icon: Option<(Option<String>, String, CenterIcon)>,
     idle_base_cache: Option<IdleBaseCache>,
+    /// Fallback key color from config.toml when theme.keys.color is None.
+    default_base: Rgb,
     /// The configured key color at full intensity.
     base: Rgb,
     /// `base` dimmed to the current key level.
@@ -1390,9 +1456,12 @@ pub struct Canvas {
     pub status_text_size: f32,
     pub theme: Theme,
     pub media_capsule_rect: Option<(f32, f32)>,
-    pub window_capsule_rect: Option<(f32, f32)>,
+    pub media_needle_x: Option<f32>,
     pub status_workspace_buttons: Vec<(u32, f32, f32)>,
     pub status_window_buttons: Vec<(u64, f32, f32)>,
+    pub status_copy_button: Option<(f32, f32)>,
+    pub status_keyboard_button: Option<(f32, f32)>,
+    pub word_copy_button: Option<(f32, f32)>,
     pub workspace_windows: Vec<niri::NiriWindowItem>,
 }
 
@@ -1427,19 +1496,27 @@ impl Canvas {
             .unwrap_or(20.0);
         let status_date_size = status_text_size;
         let theme = theme.unwrap_or_default();
-        let base_rgb = theme.keys.color.unwrap_or_else(|| Rgb::from_u32(key_color));
+        let default_base = Rgb::from_u32(key_color);
+        let base_rgb = theme.keys.color.unwrap_or(default_base);
+        let font = load_font(font_name)?;
+        let cap_height_per_em = font
+            .outline(font.glyph_id('H'))
+            .map_or(0.7, |outline| {
+                outline.bounds.height().abs() / font.units_per_em().unwrap_or(1000.0)
+            });
         let mut canvas = Self {
             width,
             height,
             pixels: vec![0; width as usize * height as usize],
             pixmap,
-            font: load_font(font_name)?,
+            font,
             fallback_fonts: load_fallback_fonts(),
+            cap_height_per_em,
             emoji_face: load_emoji_face(),
             emoji_cache: RefCell::new(HashMap::new()),
             marquee_cache: None,
-            cached_win_icon: None,
             idle_base_cache: None,
+            default_base,
             base: base_rgb,
             color: base_rgb,
             level: 100,
@@ -1449,9 +1526,12 @@ impl Canvas {
             status_text_size,
             theme,
             media_capsule_rect: None,
-            window_capsule_rect: None,
+            media_needle_x: None,
             status_workspace_buttons: Vec::new(),
             status_window_buttons: Vec::new(),
+            status_copy_button: None,
+            status_keyboard_button: None,
+            word_copy_button: None,
             workspace_windows: Vec::new(),
         };
         canvas.clear();
@@ -1460,14 +1540,23 @@ impl Canvas {
 
     pub fn set_theme(&mut self, theme: Theme) {
         if self.theme != theme {
-            if let Some(col) = theme.keys.color {
-                self.base = col;
-                self.color = col.scale(self.level);
-            }
+            let next_base = theme.keys.color.unwrap_or(self.default_base);
+            self.base = next_base;
+            self.color = next_base.scale(self.level);
             self.theme = theme;
             self.idle_base_cache = None;
             self.marquee_cache = None;
         }
+    }
+
+    fn clear_idle_hit_rects(&mut self) {
+        self.media_capsule_rect = None;
+        self.media_needle_x = None;
+        self.status_workspace_buttons.clear();
+        self.status_window_buttons.clear();
+        self.status_copy_button = None;
+        self.status_keyboard_button = None;
+        self.word_copy_button = None;
     }
 
     fn glyph_font_and_id_impl<'a>(
@@ -1503,12 +1592,14 @@ impl Canvas {
     }
 
     pub fn clear(&mut self) {
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
         self.pixels.fill(0);
     }
 
     pub fn keys(&mut self, layout: &Layout, active: Option<usize>) {
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
         for (index, button) in layout.buttons.iter().enumerate() {
@@ -1538,8 +1629,10 @@ impl Canvas {
         let text_slot = self.text_width("100%", text_size) + 8.0;
         let total = LEVEL_ICON_SLOT + LEVEL_SPACING + LEVEL_METER + TEXT_GAP + text_slot;
         let width = f32::from(self.width);
+        let max_left = (width - KEY_GAP_F - total).max(KEY_GAP_F);
         let (first, last) = fingers;
         let full = self.color;
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
         let right = right.clamp(0.0, 1.0);
@@ -1551,15 +1644,15 @@ impl Canvas {
             if opacity == 0 {
                 continue;
             }
-            let left = left.clamp(KEY_GAP_F, width - KEY_GAP_F - total).round();
+            let left = left.clamp(KEY_GAP_F, max_left).round();
             self.color = full.scale(opacity);
-            self.level_at(left, kind, percent, muted);
+            self.level_at(left, kind, percent, muted, opacity);
         }
         self.flush();
         self.color = full;
     }
 
-    fn level_at(&mut self, left: f32, kind: LevelKind, percent: Option<u32>, muted: bool) {
+    fn level_at(&mut self, left: f32, kind: LevelKind, percent: Option<u32>, muted: bool, opacity: u32) {
         const ICON_SIZE: f32 = 1.6;
         const METER_HEIGHT: f32 = 10.0;
         const TEXT_GAP: f32 = 16.0;
@@ -1577,7 +1670,12 @@ impl Canvas {
         let track = rounded_rect(meter_left, top, meter_left + LEVEL_METER, bottom, radius);
         self.fill(&track, self.color.scale(22));
         let fraction = percent.map_or(0.0, |percent| percent.min(100) as f32 / 100.0);
-        let fill_color = self.theme.levels.level_meter.map(|c| c.scale(self.level)).unwrap_or(self.color);
+        let fill_color = self
+            .theme
+            .levels
+            .level_meter
+            .map(|c| c.scale(self.level).scale(opacity))
+            .unwrap_or(self.color);
         if fraction > 0.0 && !muted {
             let right = meter_left + (LEVEL_METER * fraction).max(METER_HEIGHT);
             self.fill(
@@ -1594,7 +1692,12 @@ impl Canvas {
         };
         let text_x = meter_left + LEVEL_METER + TEXT_GAP;
         let baseline = (cy + self.cap_height(text_size) / 2.0).round();
-        let text_color = self.theme.levels.level_text.map(|c| c.scale(self.level)).unwrap_or(self.color);
+        let text_color = self
+            .theme
+            .levels
+            .level_text
+            .map(|c| c.scale(self.level).scale(opacity))
+            .unwrap_or(self.color);
         self.draw_text_on_main(
             text_x,
             baseline,
@@ -1635,6 +1738,7 @@ impl Canvas {
             .sum();
 
         let full = self.color;
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
         if let Some((esc, opacity)) = esc {
@@ -1715,6 +1819,7 @@ impl Canvas {
         let full = self.color;
         let base_esc = self.theme.keys.esc_color.unwrap_or(self.base);
         self.color = base_esc.scale(self.level).scale(fade.min(100));
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
         if let Some(button) = layout.buttons.get(index) {
@@ -1736,7 +1841,12 @@ impl Canvas {
 
         if !matches!(button.glyph, Glyph::ColorRibbon { .. } | Glyph::ColorSwatch { .. }) {
             background = if active {
-                let fill = self.theme.keys.active_color.unwrap_or_else(|| self.color.scale(20));
+                let fill = self
+                    .theme
+                    .keys
+                    .active_color
+                    .map(|c| c.scale(self.level))
+                    .unwrap_or_else(|| self.color.scale(20));
                 let (btn_top, btn_bottom) = if is_emoji {
                     (4.0, f32::from(self.height) - 4.0)
                 } else {
@@ -1748,21 +1858,17 @@ impl Canvas {
                 BLACK
             } else if is_typo {
                 // Colored amber background for autocorrect / typo fix suggestions
-                let fill = Rgb(255, 149, 0).scale(self.level as u32).scale(48);
+                let fill = Rgb(255, 149, 0).scale(self.level).scale(48);
                 self.fill(&rounded_rect(left, top, right, bottom, KEY_RADIUS), fill);
                 fill
             } else if is_recommended {
                 // Colored blue / accent background for primary recommended suggestion
                 let rec_base = self.theme.keys.active_color.unwrap_or(Rgb(10, 132, 255));
-                let fill = rec_base.scale(self.level as u32).scale(46);
+                let fill = rec_base.scale(self.level).scale(46);
                 self.fill(&rounded_rect(left, top, right, bottom, KEY_RADIUS), fill);
                 fill
             } else if matches!(button.action, Action::Clipboard(_)) {
-                let fill = Rgb(20, 32, 54).scale(self.level as u32).scale(60);
-                self.fill(&rounded_rect(left, top, right, bottom, KEY_RADIUS), fill);
-                fill
-            } else if matches!(button.action, Action::Preview) {
-                let fill = self.color.scale(5);
+                let fill = Rgb(20, 32, 54).scale(self.level).scale(60);
                 self.fill(&rounded_rect(left, top, right, bottom, KEY_RADIUS), fill);
                 fill
             } else {
@@ -1776,18 +1882,16 @@ impl Canvas {
                     34
                 } else if matches!(button.action, Action::Clipboard(_)) {
                     24
-                } else if matches!(button.action, Action::Preview) {
-                    12
                 } else {
                     22
                 };
                 let outline_color = if active {
                     self.color.scale(outline_scale)
                 } else if is_typo {
-                    Rgb(255, 149, 0).scale(self.level as u32).scale(120)
+                    Rgb(255, 149, 0).scale(self.level).scale(120)
                 } else if is_recommended {
                     let rec_base = self.theme.keys.active_color.unwrap_or(Rgb(10, 132, 255));
-                    rec_base.scale(self.level as u32).scale(110)
+                    rec_base.scale(self.level).scale(110)
                 } else {
                     self.color.scale(outline_scale)
                 };
@@ -1814,9 +1918,6 @@ impl Canvas {
             }
             Glyph::Suggestion { text, match_len, is_typo_fix } => {
                 self.draw_suggestion(cx, cy, left, right, text, *match_len, *is_typo_fix);
-            }
-            Glyph::Preview { text, cursor_pos, prefix_len } => {
-                self.draw_preview_line(left, right, cy, text, *cursor_pos, *prefix_len);
             }
             Glyph::Icon(icon) => self.icon(cx, cy, *icon, background),
             Glyph::Svg(pixmap) => {
@@ -1884,7 +1985,7 @@ impl Canvas {
                 blend_mode: tiny_skia::BlendMode::SourceOver,
                 quality: tiny_skia::FilterQuality::Bilinear,
             };
-            self.pixmap.draw_pixmap(0, 0, emoji_pixmap.as_ref(), &paint, transform, None);
+            self.pixmap.draw_pixmap(0, 0, emoji_pixmap.as_ref().as_ref(), &paint, transform, None);
             return;
         }
         self.center_text(cx, cy, emoji_str, size, self.color);
@@ -1959,125 +2060,6 @@ impl Canvas {
         }
     }
 
-    fn draw_preview_line(
-        &mut self,
-        left: f32,
-        right: f32,
-        cy: f32,
-        text: &str,
-        cursor_pos: usize,
-        prefix_len: usize,
-    ) {
-        let pad = 14.0;
-        let max_w = (right - left - pad * 2.0).max(10.0);
-        // Matching button text (key_font_size is ~23px), making line preview large and crisp
-        let font_size = (self.key_font_size * 1.05).round().clamp(22.0, 25.0);
-
-        let chars: Vec<char> = text.chars().collect();
-        let n = chars.len();
-        let c = cursor_pos.min(n);
-
-        let mut start = 0;
-        let mut end = n;
-        let cursor_width = 6.0; // 2.0px bar + 2px side margins
-
-        // Slide the visible text window so cursor stays centered/in-view
-        while start < c || end > c {
-            let p_dots = if start > 0 { "…" } else { "" };
-            let s_dots = if end < n { "…" } else { "" };
-            let before: String = chars[start..c].iter().collect();
-            let after: String = chars[c..end].iter().collect();
-
-            let before_str = format!("{}{}", p_dots, before);
-            let after_str = format!("{}{}", after, s_dots);
-
-            let w_before = self.text_width(&before_str, font_size);
-            let w_after = self.text_width(&after_str, font_size);
-            let total_w = w_before + cursor_width + w_after;
-
-            if total_w <= max_w {
-                break;
-            }
-
-            if (c - start) > (end - c) && start < c {
-                start += 1;
-            } else if end > c {
-                end -= 1;
-            } else if start < c {
-                start += 1;
-            } else {
-                break;
-            }
-        }
-
-        let p_dots = if start > 0 { "…" } else { "" };
-        let s_dots = if end < n { "…" } else { "" };
-        let before_full = format!("{}{}", p_dots, chars[start..c].iter().collect::<String>());
-        let after_str = format!("{}{}", chars[c..end].iter().collect::<String>(), s_dots);
-
-        let w_before = self.text_width(&before_full, font_size);
-        let w_after = self.text_width(&after_str, font_size);
-        let total_w = w_before + cursor_width + w_after;
-
-        let x = if total_w < max_w {
-            left + pad
-        } else {
-            right - pad - total_w
-        };
-
-        let baseline = (cy + self.cap_height(font_size) / 2.0).round();
-        let yellow = self.theme.keys.suggestion_match_color
-            .unwrap_or(Rgb(255, 214, 10))
-            .scale(self.level as u32);
-
-        // 1. Draw text preceding the cursor (separating earlier text and active typed prefix)
-        let visible_before_count = c - start;
-        let p_count = prefix_len.min(visible_before_count);
-        let pre_chars: String = chars[start..(c - p_count)].iter().collect();
-        let prefix_chars: String = chars[(c - p_count)..c].iter().collect();
-
-        let mut cur_x = x;
-        if !pre_chars.is_empty() {
-            let pre_str = format!("{}{}", p_dots, pre_chars);
-            let mut path = PathBuilder::new();
-            cur_x = self.append_text(&mut path, cur_x, baseline, &pre_str, font_size, FONT_WEIGHT);
-            if let Some(path) = path.finish() {
-                self.fill(&path, self.color.scale(85));
-            }
-        } else if !p_dots.is_empty() {
-            let mut path = PathBuilder::new();
-            cur_x = self.append_text(&mut path, cur_x, baseline, p_dots, font_size, FONT_WEIGHT);
-            if let Some(path) = path.finish() {
-                self.fill(&path, self.color.scale(85));
-            }
-        }
-
-        if !prefix_chars.is_empty() {
-            let mut path = PathBuilder::new();
-            cur_x = self.append_text(&mut path, cur_x, baseline, &prefix_chars, font_size, FONT_WEIGHT);
-            if let Some(path) = path.finish() {
-                self.fill(&path, yellow);
-            }
-        }
-
-        // 2. Draw vertical cursor bar at exact cursor position
-        let cursor_x = cur_x + 1.5;
-        let cursor_top = (cy - self.cap_height(font_size) / 2.0).round() - 1.0;
-        let cursor_bottom = (cy + self.cap_height(font_size) / 2.0).round() + 1.0;
-        let cursor_bar = rounded_rect(cursor_x, cursor_top, cursor_x + 2.0, cursor_bottom, 1.0);
-        self.fill(&cursor_bar, yellow);
-
-        // 3. Draw text following the cursor
-        if !after_str.is_empty() {
-            let after_x = cursor_x + 2.0 + 2.5;
-            let mut path = PathBuilder::new();
-            self.append_text(&mut path, after_x, baseline, &after_str, font_size, FONT_WEIGHT);
-            if let Some(path) = path.finish() {
-                self.fill(&path, self.color.scale(85));
-            }
-        }
-    }
-
     fn draw_clipboard_item(&mut self, left: f32, right: f32, cy: f32, text: &str) {
         let first_chars: String = text.chars().take(80).collect();
         let single_line: String = first_chars
@@ -2101,8 +2083,10 @@ impl Canvas {
         now_ms: u64,
         start_ms: u64,
         esc: Option<(Button, u32)>,
+        has_selection: bool,
     ) -> bool {
         let full = self.color;
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
 
@@ -2113,22 +2097,43 @@ impl Canvas {
             left_bound = f32::from(esc_btn.right) + 20.0;
         }
 
-        self.color = full.scale(fade.min(100));
+        let fade_pct = fade.min(100);
+        self.color = full.scale(fade_pct);
         let cy = f32::from(self.height) / 2.0;
 
         let font_size = self.key_font_size;
         self.draw_emoji(left_bound + 16.0, cy, "📖", font_size + 2.0);
         let content_left = left_bound + font_size + 24.0;
-        let right_bound = f32::from(self.width) - 24.0;
+        let right_bound = if has_selection {
+            let copy_right = self.width.saturating_sub(KEY_GAP);
+            let copy_left = copy_right.saturating_sub(54);
+            let copy_btn = Button {
+                left: copy_left,
+                right: copy_right,
+                glyph: Glyph::Icon(Icon::Copy),
+                action: Action::CopySelected,
+            };
+            self.button(&copy_btn, false);
+            self.word_copy_button = Some((f32::from(copy_left), f32::from(copy_right)));
+            f32::from(copy_left) - 16.0
+        } else {
+            f32::from(self.width) - 24.0
+        };
         let avail_w = (right_bound - content_left).max(10.0);
 
         let segments = def.segments();
         let total_w: f32 = segments.iter().map(|s| self.text_width(&s.text, font_size)).sum();
-        let yellow = self.theme.keys.suggestion_match_color.unwrap_or(Rgb(255, 214, 10)).scale(self.level);
+        let yellow = self
+            .theme
+            .keys
+            .suggestion_match_color
+            .unwrap_or(Rgb(255, 214, 10))
+            .scale(self.level)
+            .scale(fade_pct);
+        let baseline = (cy + self.cap_height(font_size) / 2.0).round();
 
         let is_fast = if total_w <= avail_w {
             let start_x = ((content_left + right_bound) - total_w) / 2.0;
-            let baseline = (cy + self.cap_height(font_size) / 2.0).round();
             let mut curr_x = start_x;
             for seg in &segments {
                 let col = if seg.is_yellow { yellow } else { self.color };
@@ -2141,22 +2146,36 @@ impl Canvas {
             false
         } else {
             let text_color = self.color;
-            let sep_color = self.theme.status.center.marquee_separator.unwrap_or(Rgb(85, 85, 85)).scale(self.level);
-            let (r, g, b) = (text_color.0, text_color.1, text_color.2);
+            let sep_color = self
+                .theme
+                .status
+                .center
+                .marquee_separator
+                .unwrap_or(Rgb(85, 85, 85))
+                .scale(self.level)
+                .scale(fade_pct);
+            let color_rgb = (text_color.0, text_color.1, text_color.2);
+            let sep_rgb = (sep_color.0, sep_color.1, sep_color.2);
+            let accent_rgb = (yellow.0, yellow.1, yellow.2);
+            let baseline_y = baseline as i32;
             let is_cached = self.marquee_cache.as_ref().is_some_and(|c| {
-                c.text == def.text && (c.size - font_size).abs() < 0.1 && c.color_rgb == (r, g, b)
+                c.kind == MarqueeKind::WordDefinition
+                    && c.text == def.text
+                    && (c.size - font_size).abs() < 0.1
+                    && c.baseline_y == baseline_y
+                    && c.color_rgb == color_rgb
+                    && c.sep_rgb == sep_rgb
+                    && c.accent_rgb == accent_rgb
             });
 
             if !is_cached {
                 let sep = "   •   ";
                 let sep_w = self.text_width(sep, font_size);
                 let loop_dist = (total_w + sep_w).round();
-                let cache_w = (loop_dist + avail_w + 50.0).round() as u32;
+                let cache_w = (loop_dist + 10.0).ceil().clamp(100.0, 16384.0) as u32;
 
-                if let Some(mut pixmap) = Pixmap::new(cache_w.max(100), u32::from(self.height)) {
+                if let Some(mut pixmap) = Pixmap::new(cache_w, u32::from(self.height)) {
                     pixmap.fill(Color::TRANSPARENT);
-                    let baseline = (cy + self.cap_height(font_size) / 2.0).round();
-
                     let mut sx = 0.0f32;
                     for seg in &segments {
                         let col = if seg.is_yellow { yellow } else { text_color };
@@ -2171,7 +2190,7 @@ impl Canvas {
                     }
 
                     let mut sep_path = tiny_skia::PathBuilder::new();
-                    sx = self.append_text(&mut sep_path, sx, baseline, sep, font_size, FONT_WEIGHT);
+                    self.append_text(&mut sep_path, sx, baseline, sep, font_size, FONT_WEIGHT);
                     if let Some(sp) = sep_path.finish() {
                         let mut sep_paint = Paint::default();
                         sep_paint.set_color_rgba8(sep_color.0, sep_color.1, sep_color.2, 255);
@@ -2179,22 +2198,14 @@ impl Canvas {
                         pixmap.fill_path(&sp, &sep_paint, FillRule::Winding, Transform::identity(), None);
                     }
 
-                    for seg in &segments {
-                        let col = if seg.is_yellow { yellow } else { text_color };
-                        let mut path = tiny_skia::PathBuilder::new();
-                        sx = self.append_text_styled(&mut path, sx, baseline, &seg.text, font_size, FONT_WEIGHT, seg.is_italic);
-                        if let Some(p) = path.finish() {
-                            let mut paint = Paint::default();
-                            paint.set_color_rgba8(col.0, col.1, col.2, 255);
-                            paint.anti_alias = true;
-                            pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                        }
-                    }
-
                     self.marquee_cache = Some(MarqueeCache {
+                        kind: MarqueeKind::WordDefinition,
                         text: def.text.clone(),
                         size: font_size,
-                        color_rgb: (r, g, b),
+                        baseline_y,
+                        color_rgb,
+                        sep_rgb,
+                        accent_rgb,
                         pixmap,
                         loop_dist,
                         start_ms,
@@ -2215,6 +2226,7 @@ impl Canvas {
             }
             true
         };
+        self.color = full;
         self.flush();
         is_fast
     }
@@ -2226,24 +2238,30 @@ impl Canvas {
         let rib_w = (right - left).max(10.0);
 
         let path = capsule_fill_path(left, top, right, bottom, radius, right);
-
-        let step = 3.0f32;
-        let mut x = left;
-        while x < right {
-            let next_x = (x + step).min(right);
-            let h = ((x - left) / rib_w).clamp(0.0, 1.0);
-            let (r, g, b) = hsv_to_rgb(h, 1.0, 1.0);
-            let mut paint = Paint::default();
-            let alpha = ((self.level as f32 / 100.0) * 235.0).round() as u8;
-            paint.set_color_rgba8(r, g, b, alpha);
-            paint.anti_alias = false;
-
-            let rect_w = next_x - x;
-            let rect_h = bottom - top;
-            if let Some(rect) = Rect::from_xywh(x, top, rect_w, rect_h) {
-                self.pixmap.fill_rect(rect, &paint, Transform::identity(), None);
-            }
-            x = next_x;
+        let alpha = ((self.level as f32 / 100.0) * 235.0).round() as u8;
+        let stops = [
+            tiny_skia::GradientStop::new(0.0 / 6.0, Color::from_rgba8(255, 0, 0, alpha)),
+            tiny_skia::GradientStop::new(1.0 / 6.0, Color::from_rgba8(255, 255, 0, alpha)),
+            tiny_skia::GradientStop::new(2.0 / 6.0, Color::from_rgba8(0, 255, 0, alpha)),
+            tiny_skia::GradientStop::new(3.0 / 6.0, Color::from_rgba8(0, 255, 255, alpha)),
+            tiny_skia::GradientStop::new(4.0 / 6.0, Color::from_rgba8(0, 0, 255, alpha)),
+            tiny_skia::GradientStop::new(5.0 / 6.0, Color::from_rgba8(255, 0, 255, alpha)),
+            tiny_skia::GradientStop::new(1.0, Color::from_rgba8(255, 0, 0, alpha)),
+        ];
+        if let Some(shader) = tiny_skia::LinearGradient::new(
+            tiny_skia::Point::from_xy(left, top),
+            tiny_skia::Point::from_xy(right, top),
+            stops.to_vec(),
+            tiny_skia::SpreadMode::Pad,
+            Transform::identity(),
+        ) {
+            let paint = Paint {
+                shader,
+                anti_alias: true,
+                ..Default::default()
+            };
+            self.pixmap
+                .fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
         }
 
         let stroke = Stroke {
@@ -2388,21 +2406,35 @@ impl Canvas {
     /// sensor: its tail moves by `ARROW_TAIL_TRAVEL`, its tip twice as far,
     /// so it stretches while it moves.
     pub fn touch_id(&mut self, state: &str, nudge: f32, esc: Option<Button>, active: bool) {
+        self.clear_idle_hit_rects();
         self.idle_base_cache = None;
         self.pixmap.fill(Color::BLACK);
         if let Some(esc) = esc {
             self.button(&esc, active);
         }
+        let ru = status::is_russian_locale();
         let (parts, color, arrow): (&[(&str, f32)], Rgb, bool) = match state {
-            "matched" => (&[("Разблокировано", STRONG_WEIGHT)], Rgb(0x34, 0xc7, 0x59), false),
-            "retry" => (&[("Повторите попытку", STRONG_WEIGHT)], Rgb(0xff, 0x9f, 0x0a), true),
+            "matched" => (
+                &[(if ru { "Разблокировано" } else { "Unlocked" }, STRONG_WEIGHT)],
+                Rgb(0x34, 0xc7, 0x59),
+                false,
+            ),
+            "retry" => (
+                &[(if ru { "Повторите попытку" } else { "Try again" }, STRONG_WEIGHT)],
+                Rgb(0xff, 0x9f, 0x0a),
+                true,
+            ),
             "failed" => (
-                &[("Введите пароль", STRONG_WEIGHT)],
+                &[(if ru { "Введите пароль" } else { "Enter password" }, STRONG_WEIGHT)],
                 Rgb(0xff, 0x45, 0x3a),
                 false,
             ),
             _ => (
-                &[("Разблокируйте", STRONG_WEIGHT), (" с помощью Touch ID", FONT_WEIGHT)],
+                if ru {
+                    &[("Разблокируйте", STRONG_WEIGHT), (" с помощью Touch ID", FONT_WEIGHT)]
+                } else {
+                    &[("Unlock", STRONG_WEIGHT), (" with Touch ID", FONT_WEIGHT)]
+                },
                 self.color,
                 true,
             ),
@@ -2486,86 +2518,89 @@ impl Canvas {
         format!("{truncated}{ellipsis}")
     }
 
-fn blit_marquee(
-    main_pixmap: &mut Pixmap,
-    cache: &MarqueeCache,
-    window_x: usize,
-    window_w: usize,
-    now_ms: u64,
-) {
-    let loop_dist = cache.loop_dist;
-    if loop_dist <= 0.0 || window_w == 0 {
-        return;
-    }
-    let speed = 54.0f32; // 54 pixels per second (smooth 30fps scrolling)
-    let elapsed = (now_ms.saturating_sub(cache.start_ms) as f32) / 1000.0;
-    let offset = ((elapsed * speed) % loop_dist).round() as usize;
+    fn blit_marquee(
+        main_pixmap: &mut Pixmap,
+        cache: &MarqueeCache,
+        window_x: usize,
+        window_w: usize,
+        now_ms: u64,
+    ) {
+        let loop_dist = cache.loop_dist;
+        let loop_dist_px = loop_dist.round() as usize;
+        if loop_dist <= 0.0 || loop_dist_px == 0 || window_w == 0 {
+            return;
+        }
+        let speed = 54.0f32; // 54 pixels per second
+        let elapsed = (now_ms.saturating_sub(cache.start_ms) as f32) / 1000.0;
+        let offset = ((elapsed * speed) % loop_dist).round() as usize % loop_dist_px;
 
-    let cache_w = cache.pixmap.width() as usize;
-    let cache_h = cache.pixmap.height() as usize;
-    let cache_pixels = cache.pixmap.pixels();
-    let main_w = main_pixmap.width() as usize;
-    let main_h = main_pixmap.height() as usize;
-    let main_pixels = main_pixmap.pixels_mut();
-    let loop_dist_px = loop_dist.round() as usize;
+        let cache_w = cache.pixmap.width() as usize;
+        let cache_h = cache.pixmap.height() as usize;
+        let cache_pixels = cache.pixmap.pixels();
+        let main_w = main_pixmap.width() as usize;
+        let main_h = main_pixmap.height() as usize;
+        let main_pixels = main_pixmap.pixels_mut();
 
-    if window_x >= main_w || cache_h > main_h {
-        return;
-    }
-    let actual_w = window_w.min(main_w - window_x);
-    let feather = 16usize.min(actual_w / 3);
+        if window_x >= main_w || cache_h > main_h {
+            return;
+        }
+        let actual_w = window_w.min(main_w - window_x);
+        let feather = 16usize.min(actual_w / 3);
+        let denom = feather as u32;
 
-    for y in 0..cache_h {
-        let cache_row = y * cache_w;
-        let main_row = y * main_w + window_x;
-        for x in 0..actual_w {
-            let src_x = (offset + x) % loop_dist_px;
-            if src_x < cache_w {
-                let p = cache_pixels[cache_row + src_x];
-                let a = p.alpha();
-                if a > 0 {
-                    let (r, g, b) = (p.red(), p.green(), p.blue());
-                    let (r, g, b, a) = if feather > 0 && x < feather {
-                        let f = x as u32;
-                        let denom = feather as u32;
-                        (
-                            ((r as u32 * f + denom / 2) / denom) as u8,
-                            ((g as u32 * f + denom / 2) / denom) as u8,
-                            ((b as u32 * f + denom / 2) / denom) as u8,
-                            ((a as u32 * f + denom / 2) / denom) as u8,
-                        )
-                    } else if feather > 0 && x >= actual_w - feather {
-                        let f = (actual_w - 1 - x) as u32;
-                        let denom = feather as u32;
-                        (
-                            ((r as u32 * f + denom / 2) / denom) as u8,
-                            ((g as u32 * f + denom / 2) / denom) as u8,
-                            ((b as u32 * f + denom / 2) / denom) as u8,
-                            ((a as u32 * f + denom / 2) / denom) as u8,
-                        )
-                    } else {
-                        (r, g, b, a)
-                    };
-                    let dst_idx = main_row + x;
-                    let dst = main_pixels[dst_idx];
-                    let inv_a = 255 - a as u32;
-                    let dr = r as u32 + (dst.red() as u32 * inv_a + 127) / 255;
-                    let dg = g as u32 + (dst.green() as u32 * inv_a + 127) / 255;
-                    let db = b as u32 + (dst.blue() as u32 * inv_a + 127) / 255;
-                    let da = a as u32 + (dst.alpha() as u32 * inv_a + 127) / 255;
-                    if let Some(res) = tiny_skia::PremultipliedColorU8::from_rgba(
-                        dr.min(255) as u8,
-                        dg.min(255) as u8,
-                        db.min(255) as u8,
-                        da.min(255) as u8,
-                    ) {
-                        main_pixels[dst_idx] = res;
+        for y in 0..cache_h {
+            let cache_row = y * cache_w;
+            let main_row = y * main_w + window_x;
+            let mut src_x = offset;
+            for x in 0..actual_w {
+                if src_x < cache_w {
+                    let p = cache_pixels[cache_row + src_x];
+                    let a = p.alpha();
+                    if a > 0 {
+                        let (r, g, b) = (p.red(), p.green(), p.blue());
+                        let (r, g, b, a) = if feather > 0 && x < feather {
+                            let f = x as u32;
+                            (
+                                ((r as u32 * f + denom / 2) / denom) as u8,
+                                ((g as u32 * f + denom / 2) / denom) as u8,
+                                ((b as u32 * f + denom / 2) / denom) as u8,
+                                ((a as u32 * f + denom / 2) / denom) as u8,
+                            )
+                        } else if feather > 0 && x >= actual_w - feather {
+                            let f = (actual_w - 1 - x) as u32;
+                            (
+                                ((r as u32 * f + denom / 2) / denom) as u8,
+                                ((g as u32 * f + denom / 2) / denom) as u8,
+                                ((b as u32 * f + denom / 2) / denom) as u8,
+                                ((a as u32 * f + denom / 2) / denom) as u8,
+                            )
+                        } else {
+                            (r, g, b, a)
+                        };
+                        let dst_idx = main_row + x;
+                        let dst = main_pixels[dst_idx];
+                        let inv_a = 255 - a as u32;
+                        let dr = r as u32 + (dst.red() as u32 * inv_a + 127) / 255;
+                        let dg = g as u32 + (dst.green() as u32 * inv_a + 127) / 255;
+                        let db = b as u32 + (dst.blue() as u32 * inv_a + 127) / 255;
+                        let da = a as u32 + (dst.alpha() as u32 * inv_a + 127) / 255;
+                        if let Some(res) = tiny_skia::PremultipliedColorU8::from_rgba(
+                            dr.min(255) as u8,
+                            dg.min(255) as u8,
+                            db.min(255) as u8,
+                            da.min(255) as u8,
+                        ) {
+                            main_pixels[dst_idx] = res;
+                        }
                     }
+                }
+                src_x += 1;
+                if src_x >= loop_dist_px {
+                    src_x = 0;
                 }
             }
         }
     }
-}
 
     #[allow(clippy::too_many_arguments)]
     fn draw_icon_text(
@@ -2713,13 +2748,11 @@ fn blit_marquee(
         cpu_percent: Option<u32>,
         cpu_temp: Option<u32>,
         keyboard_layout: Option<&str>,
+        has_selection: bool,
         shift: (f32, f32),
         now_ms: u64,
     ) -> (bool, Option<u64>) {
-        self.media_capsule_rect = None;
-        self.window_capsule_rect = None;
-        self.status_workspace_buttons.clear();
-        self.status_window_buttons.clear();
+        self.clear_idle_hit_rects();
 
         let clock_cycle_time = now_ms % (3 * CYCLING_STEP_MS);
         let clock_idx = (clock_cycle_time / CYCLING_STEP_MS) as usize;
@@ -2764,35 +2797,58 @@ fn blit_marquee(
             0
         };
 
-        let key = IdleBaseKey {
-            has_esc: layout.is_some(),
-            active_esc,
-            has_media_capsule,
-            clock_time: clock_data.time.clone(),
-            clock_weekday: clock_data.weekday.clone(),
-            clock_date: clock_data.date.clone(),
-            clock_idx,
-            battery,
-            battery_idx,
-            cpu_percent,
-            ram_percent,
-            cpu_temp,
-            sysmon_idx,
-            volume,
-            brightness,
-            sound_brt_idx,
-            keyboard_layout: keyboard_layout.map(str::to_string),
-            level: self.level,
-            shift: shift_key,
-        };
-
-        let is_cache_hit = self.idle_base_cache.as_ref().is_some_and(|c| c.key == key);
+        let is_cache_hit = self.idle_base_cache.as_ref().is_some_and(|c| {
+            c.key.matches(
+                layout.is_some(),
+                active_esc,
+                has_media_capsule,
+                clock_data,
+                clock_idx,
+                battery,
+                battery_idx,
+                cpu_percent,
+                ram_percent,
+                cpu_temp,
+                sysmon_idx,
+                volume,
+                brightness,
+                sound_brt_idx,
+                keyboard_layout,
+                has_selection,
+                self.level,
+                shift_key,
+            )
+        });
 
         let (left_limit, right_limit) = if is_cache_hit {
             let cached = self.idle_base_cache.as_ref().unwrap();
             self.pixmap.data_mut().copy_from_slice(cached.pixmap.data());
+            self.status_copy_button = cached.status_copy_button;
+            self.status_keyboard_button = cached.status_keyboard_button;
             (cached.left_limit, cached.right_limit)
         } else {
+            let key = IdleBaseKey {
+                has_esc: layout.is_some(),
+                active_esc,
+                has_media_capsule,
+                clock_time: clock_data.time.clone(),
+                clock_weekday: clock_data.weekday.clone(),
+                clock_date: clock_data.date.clone(),
+                clock_idx,
+                battery,
+                battery_idx,
+                cpu_percent,
+                ram_percent,
+                cpu_temp,
+                sysmon_idx,
+                volume,
+                brightness,
+                sound_brt_idx,
+                keyboard_layout: keyboard_layout.map(str::to_string),
+                has_selection,
+                level: self.level,
+                shift: shift_key,
+            };
             self.pixmap.fill(Color::BLACK);
             let cy = (f32::from(self.height) / 2.0 + shift.1).round();
             let icon_scale = (self.status_text_size / 20.0) * 0.85;
@@ -2814,13 +2870,16 @@ fn blit_marquee(
 
             // 2. Left side: Cycling Date & Time in the left corner
             // Format: 1) HH:MM, 2) Weekday, 3) Date
-            let actual_left = (left_bound + shift.0).max(0.0);
+            let actual_left = (left_bound + 2.0 + shift.0).max(0.0);
             let date_size = self.status_date_size;
-            let reserved_clock_w = self
-                .text_width("30 сентября", date_size)
-                .max(self.text_width("Понедельник", date_size))
-                .max(self.text_width("Воскресенье", date_size))
-                + 8.0;
+            let reserved_clock_w = if status::is_russian_locale() {
+                self.text_width("30 сентября", date_size)
+                    .max(self.text_width("Понедельник", date_size))
+                    .max(self.text_width("Воскресенье", date_size))
+            } else {
+                self.text_width("September 30", date_size)
+                    .max(self.text_width("Wednesday", date_size))
+            } + 8.0;
             let slot_w = reserved_clock_w
                 .max(self.text_width(&clock_data.time, date_size))
                 .max(self.text_width(&clock_data.weekday, date_size))
@@ -2848,7 +2907,7 @@ fn blit_marquee(
 
             // 3. Right side widgets (drawn right-to-left, flush to right edge):
             // Battery -> SysMon (CPU/RAM/Temp) -> Sound/Brightness (Vol/Brt) -> Keyboard
-            let mut right_bound = (f32::from(self.width) + shift.0).min(f32::from(self.width));
+            let mut right_bound = (f32::from(self.width) - 2.0 + shift.0).min(f32::from(self.width));
             const WIDGET_GAP: f32 = 14.0;
             const KEYBOARD_GAP: f32 = 33.0;
             let widget_base = self.base;
@@ -3020,17 +3079,19 @@ fn blit_marquee(
                     reserved_sound_brt_w,
                     now_ms,
                 );
-                right_bound -= w + KEYBOARD_GAP;
+                right_bound -= w + if keyboard_layout.is_some() { KEYBOARD_GAP } else { WIDGET_GAP };
             }
 
             // 3d. Keyboard layout: Keyboard icon + RU/EN (placed before Sound/Brightness)
+            let mut kbd_rect: Option<(f32, f32)> = None;
             if let Some(layout_str) = keyboard_layout {
                 let kbd_color = self.theme.status.hardware.keyboard_layout.unwrap_or(widget_base).scale(self.level);
                 let reserved_layout_w = self
                     .text_width("RU", text_size)
                     .max(self.text_width("EN", text_size));
+                let kbd_right = right_bound;
                 let w = self.draw_icon_text(
-                    right_bound,
+                    kbd_right,
                     cy,
                     Icon::KeyboardDevice,
                     icon_scale,
@@ -3040,7 +3101,28 @@ fn blit_marquee(
                     kbd_color,
                     reserved_layout_w,
                 );
-                right_bound -= w + WIDGET_GAP;
+                let kbd_left = (kbd_right - w).max(0.0);
+                kbd_rect = Some((
+                    (kbd_left - 6.0).max(0.0),
+                    (kbd_right + 6.0).min(f32::from(self.width)),
+                ));
+                right_bound -= w + if has_selection { KEYBOARD_GAP } else { WIDGET_GAP };
+            }
+
+            // 3e. Copy Selected icon button before Keyboard Layout (hidden when nothing is selected)
+            let mut copy_rect: Option<(f32, f32)> = None;
+            if has_selection {
+                let icon_box_w = 26.0 * icon_scale;
+                let copy_right = right_bound;
+                let copy_left = (copy_right - icon_box_w).max(0.0);
+                let copy_cx = copy_left + icon_box_w / 2.0;
+                let copy_col = widget_base.scale(self.level);
+                self.icon_sized(copy_cx, cy, Icon::Copy, BLACK, icon_scale, copy_col);
+                copy_rect = Some((
+                    (copy_left - 10.0).max(0.0),
+                    (copy_right + 10.0).min(f32::from(self.width)),
+                ));
+                right_bound -= icon_box_w + WIDGET_GAP;
             }
 
             let left_limit = left_bound_end + 36.0;
@@ -3085,11 +3167,15 @@ fn blit_marquee(
                 None => Pixmap::new(u32::from(self.width), u32::from(self.height)).unwrap(),
             };
             cache_pixmap.data_mut().copy_from_slice(self.pixmap.data());
+            self.status_copy_button = copy_rect;
+            self.status_keyboard_button = kbd_rect;
             self.idle_base_cache = Some(IdleBaseCache {
                 key,
                 pixmap: cache_pixmap,
                 left_limit,
                 right_limit,
+                status_copy_button: copy_rect,
+                status_keyboard_button: kbd_rect,
             });
 
             (left_limit, right_limit)
@@ -3143,24 +3229,27 @@ fn blit_marquee(
                     played_paint.anti_alias = true;
                     self.pixmap
                         .fill_path(&played_path, &played_paint, FillRule::Winding, Transform::identity(), None);
+                }
 
-                    if p < 0.99 && played_right <= bar_right - radius {
-                        let mut needle_builder = PathBuilder::new();
-                        needle_builder.move_to(played_right, top);
-                        needle_builder.line_to(played_right, bottom);
-                        if let Some(needle_path) = needle_builder.finish() {
-                            let stroke = Stroke {
-                                width: 1.5,
-                                line_cap: LineCap::Butt,
-                                ..Default::default()
-                            };
-                            let mut needle_paint = Paint::default();
-                            needle_paint.set_color_rgba8(needle_col.0, needle_col.1, needle_col.2, needle_alpha);
-                            needle_paint.anti_alias = true;
-                            self.pixmap
-                                .stroke_path(&needle_path, &needle_paint, &stroke, Transform::identity(), None);
-                        }
-                    }
+                let min_needle_x = (bar_left + radius).min(bar_right);
+                let max_needle_x = (bar_right - radius).max(bar_left);
+                let needle_x = (bar_left + bar_w * p).clamp(min_needle_x, max_needle_x);
+                self.media_needle_x = Some(needle_x);
+
+                let mut needle_builder = PathBuilder::new();
+                needle_builder.move_to(needle_x, top);
+                needle_builder.line_to(needle_x, bottom);
+                if let Some(needle_path) = needle_builder.finish() {
+                    let stroke = Stroke {
+                        width: 1.5,
+                        line_cap: LineCap::Butt,
+                        ..Default::default()
+                    };
+                    let mut needle_paint = Paint::default();
+                    needle_paint.set_color_rgba8(needle_col.0, needle_col.1, needle_col.2, needle_alpha);
+                    needle_paint.anti_alias = true;
+                    self.pixmap
+                        .stroke_path(&needle_path, &needle_paint, &stroke, Transform::identity(), None);
                 }
 
                 let progress_wake = if media_playing {
@@ -3211,15 +3300,33 @@ fn blit_marquee(
                     let window_w = (right_limit - window_x).max(1.0).round() as u32;
 
                     let color_rgb = (center_color.0, center_color.1, center_color.2);
+                    let sep_rgb = (sep_color.0, sep_color.1, sep_color.2);
+                    let baseline_y = baseline as i32;
                     let is_cached = self.marquee_cache.as_ref().is_some_and(|c| {
-                        c.text == track && (c.size - text_size).abs() < 0.1 && c.color_rgb == color_rgb
+                        c.kind == MarqueeKind::Media
+                            && c.text == track
+                            && (c.size - text_size).abs() < 0.1
+                            && c.baseline_y == baseline_y
+                            && c.color_rgb == color_rgb
+                            && c.sep_rgb == sep_rgb
                     });
 
                     if !is_cached {
+                        let clipped: String;
+                        let draw_track = if track.chars().count() > MAX_MARQUEE_CHARS {
+                            clipped = format!(
+                                "{}…",
+                                track.chars().take(MAX_MARQUEE_CHARS).collect::<String>()
+                            );
+                            clipped.as_str()
+                        } else {
+                            track
+                        };
+                        let draw_track_w = self.text_width(draw_track, text_size);
                         let sep = "    •    ";
                         let sep_w = self.text_width(sep, text_size);
-                        let loop_dist = (full_text_w + sep_w).round();
-                        let pixmap_w = (loop_dist + 10.0).ceil() as u32;
+                        let loop_dist = (draw_track_w + sep_w).round();
+                        let pixmap_w = (loop_dist + 10.0).ceil().clamp(64.0, 16384.0) as u32;
                         let pixmap_h = u32::from(self.height);
                         if let Some(mut cache_pixmap) = Pixmap::new(pixmap_w, pixmap_h) {
                             cache_pixmap.fill(Color::TRANSPARENT);
@@ -3227,14 +3334,14 @@ fn blit_marquee(
                                 &mut cache_pixmap,
                                 0.0,
                                 baseline,
-                                track,
+                                draw_track,
                                 text_size,
                                 FONT_WEIGHT,
                                 center_color,
                             );
                             self.draw_text_on_target(
                                 &mut cache_pixmap,
-                                full_text_w,
+                                draw_track_w,
                                 baseline,
                                 sep,
                                 text_size,
@@ -3242,9 +3349,13 @@ fn blit_marquee(
                                 sep_color,
                             );
                             self.marquee_cache = Some(MarqueeCache {
+                                kind: MarqueeKind::Media,
                                 text: track.to_string(),
                                 size: text_size,
+                                baseline_y,
                                 color_rgb,
+                                sep_rgb,
+                                accent_rgb: (0, 0, 0),
                                 pixmap: cache_pixmap,
                                 loop_dist,
                                 start_ms: now_ms,
@@ -3383,8 +3494,7 @@ fn blit_marquee(
                     if win.id != 0 {
                         self.status_window_buttons.push((win.id, btn_left, btn_right));
                     }
-                    let is_focused = win.is_focused
-                        || active_window.is_some_and(|aw| aw.title == win.title.as_deref().unwrap_or(""));
+                    let is_focused = win.is_focused;
                     let path = rounded_rect(btn_left, btn_top, btn_right, btn_bottom, btn_radius);
 
                     if is_focused {
@@ -3468,15 +3578,33 @@ fn blit_marquee(
                         let window_w = (right_limit - window_x).max(1.0).round() as u32;
 
                         let color_rgb = (center_color.0, center_color.1, center_color.2);
+                        let sep_rgb = (sep_color.0, sep_color.1, sep_color.2);
+                        let baseline_y = baseline as i32;
                         let is_cached = self.marquee_cache.as_ref().is_some_and(|c| {
-                            c.text == text && (c.size - text_size).abs() < 0.1 && c.color_rgb == color_rgb
+                            c.kind == MarqueeKind::Window
+                                && c.text == text
+                                && (c.size - text_size).abs() < 0.1
+                                && c.baseline_y == baseline_y
+                                && c.color_rgb == color_rgb
+                                && c.sep_rgb == sep_rgb
                         });
 
                         if !is_cached {
+                            let clipped: String;
+                            let draw_text = if text.chars().count() > MAX_MARQUEE_CHARS {
+                                clipped = format!(
+                                    "{}…",
+                                    text.chars().take(MAX_MARQUEE_CHARS).collect::<String>()
+                                );
+                                clipped.as_str()
+                            } else {
+                                text
+                            };
+                            let draw_text_w = self.text_width(draw_text, text_size);
                             let sep = "    •    ";
                             let sep_w = self.text_width(sep, text_size);
-                            let loop_dist = (full_text_w + sep_w).round();
-                            let pixmap_w = (loop_dist + 10.0).ceil() as u32;
+                            let loop_dist = (draw_text_w + sep_w).round();
+                            let pixmap_w = (loop_dist + 10.0).ceil().clamp(64.0, 16384.0) as u32;
                             let pixmap_h = u32::from(self.height);
                             if let Some(mut cache_pixmap) = Pixmap::new(pixmap_w, pixmap_h) {
                                 cache_pixmap.fill(Color::TRANSPARENT);
@@ -3484,14 +3612,14 @@ fn blit_marquee(
                                     &mut cache_pixmap,
                                     0.0,
                                     baseline,
-                                    text,
+                                    draw_text,
                                     text_size,
                                     FONT_WEIGHT,
                                     center_color,
                                 );
                                 self.draw_text_on_target(
                                     &mut cache_pixmap,
-                                    full_text_w,
+                                    draw_text_w,
                                     baseline,
                                     sep,
                                     text_size,
@@ -3499,9 +3627,13 @@ fn blit_marquee(
                                     sep_color,
                                 );
                                 self.marquee_cache = Some(MarqueeCache {
+                                    kind: MarqueeKind::Window,
                                     text: text.to_string(),
                                     size: text_size,
+                                    baseline_y,
                                     color_rgb,
+                                    sep_rgb,
+                                    accent_rgb: (0, 0, 0),
                                     pixmap: cache_pixmap,
                                     loop_dist,
                                     start_ms: now_ms,
@@ -3601,19 +3733,12 @@ fn blit_marquee(
         let mut bounds: Option<Rect> = None;
         for shape in &shapes {
             let pad = shape.pad() * size;
-            let Some(path) = shape
-                .path()
-                .clone()
-                .transform(Transform::from_scale(scale, scale))
-            else {
-                continue;
-            };
-            let path_bounds = path.bounds();
+            let raw_bounds = shape.path().bounds();
             let rect = Rect::from_ltrb(
-                path_bounds.left() - pad,
-                path_bounds.top() - pad,
-                path_bounds.right() + pad,
-                path_bounds.bottom() + pad,
+                raw_bounds.left() * scale - pad,
+                raw_bounds.top() * scale - pad,
+                raw_bounds.right() * scale + pad,
+                raw_bounds.bottom() * scale + pad,
             );
             bounds = match (bounds, rect) {
                 (Some(old), Some(new)) => Rect::from_ltrb(
@@ -3659,47 +3784,67 @@ fn blit_marquee(
         emoji_face: &Option<freetype::Face>,
         emoji_cache: &EmojiCache,
         c: char,
-    ) -> Option<(Pixmap, f32, f32, f32)> {
+    ) -> Option<EmojiEntry> {
         if !is_emoji_char(c) {
             return None;
         }
-        if let Some(entry) = emoji_cache.borrow().get(&c) {
-            return Some(entry.clone());
+        if let Some(cached) = emoji_cache.borrow().get(&c) {
+            return cached.clone();
         }
-        let face = emoji_face.as_ref()?;
-        let _ = face.select_size(0);
-        if face.load_char(c as usize, freetype::face::LoadFlag::COLOR).is_err() {
+        let Some(face) = emoji_face.as_ref() else {
             return None;
+        };
+        let loaded = (|| {
+            if face.get_char_index(c as usize).unwrap_or(0) == 0 {
+                return None;
+            }
+            if face.load_char(c as usize, freetype::face::LoadFlag::COLOR).is_err() {
+                return None;
+            }
+            let glyph = face.glyph();
+            if glyph.render_glyph(freetype::render_mode::RenderMode::Normal).is_err() {
+                return None;
+            }
+            let bitmap = glyph.bitmap();
+            let w = bitmap.width() as u32;
+            let h = bitmap.rows() as u32;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let mut emoji_pixmap = Pixmap::new(w, h)?;
+            for (src, dst) in bitmap.buffer().chunks_exact(4).zip(emoji_pixmap.pixels_mut()) {
+                let a = src[3];
+                let r = src[2].min(a);
+                let g = src[1].min(a);
+                let b = src[0].min(a);
+                *dst = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a)
+                    .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
+            }
+            let adv = (glyph.advance().x >> 6) as f32;
+            let left = glyph.bitmap_left() as f32;
+            let top = glyph.bitmap_top() as f32;
+            Some((Arc::new(emoji_pixmap), adv, left, top))
+        })();
+        let mut cache = emoji_cache.borrow_mut();
+        if cache.len() >= MAX_EMOJI_CACHE_ENTRIES {
+            cache.clear();
         }
-        let glyph = face.glyph();
-        if glyph.render_glyph(freetype::render_mode::RenderMode::Normal).is_err() {
-            return None;
-        }
-        let bitmap = glyph.bitmap();
-        let w = bitmap.width() as u32;
-        let h = bitmap.rows() as u32;
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let mut emoji_pixmap = Pixmap::new(w, h)?;
-        for (src, dst) in bitmap.buffer().chunks_exact(4).zip(emoji_pixmap.pixels_mut()) {
-            let a = src[3];
-            let r = src[2].min(a);
-            let g = src[1].min(a);
-            let b = src[0].min(a);
-            *dst = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a)
-                .unwrap_or(tiny_skia::PremultipliedColorU8::TRANSPARENT);
-        }
-        let adv = (glyph.advance().x >> 6) as f32;
-        let left = glyph.bitmap_left() as f32;
-        let top = glyph.bitmap_top() as f32;
-        let entry = (emoji_pixmap, adv, left, top);
-        emoji_cache.borrow_mut().insert(c, entry.clone());
-        Some(entry)
+        cache.insert(c, loaded.clone());
+        loaded
     }
 
-    fn get_or_load_emoji(&self, c: char) -> Option<(Pixmap, f32, f32, f32)> {
+    fn get_or_load_emoji(&self, c: char) -> Option<EmojiEntry> {
         Self::get_or_load_emoji_impl(&self.emoji_face, &self.emoji_cache, c)
+    }
+
+    fn emoji_advance(&self, c: char) -> Option<f32> {
+        if !is_emoji_char(c) {
+            return None;
+        }
+        if let Some(cached) = self.emoji_cache.borrow().get(&c) {
+            return cached.as_ref().map(|(_, adv, _, _)| *adv);
+        }
+        Self::get_or_load_emoji_impl(&self.emoji_face, &self.emoji_cache, c).map(|(_, adv, _, _)| adv)
     }
 
     fn text_width(&self, text: &str, size: f32) -> f32 {
@@ -3709,7 +3854,7 @@ fn blit_marquee(
             if is_emoji_modifier(character) {
                 continue;
             }
-            if let Some((_, adv, _, _)) = self.get_or_load_emoji(character) {
+            if let Some(adv) = self.emoji_advance(character) {
                 let emoji_adv = if adv > 0.0 { adv } else { 128.0 } * (size / 128.0);
                 width += emoji_adv;
                 previous = None;
@@ -3768,9 +3913,12 @@ fn blit_marquee(
         weight: f32,
         color: Rgb,
     ) -> f32 {
-        font.set_variation(b"wght", weight);
-        for fallback in fallback_fonts.iter_mut() {
-            fallback.set_variation(b"wght", weight);
+        let custom_weight = (weight - FONT_WEIGHT).abs() >= f32::EPSILON;
+        if custom_weight {
+            font.set_variation(b"wght", weight);
+            for fallback in fallback_fonts.iter_mut() {
+                fallback.set_variation(b"wght", weight);
+            }
         }
 
         let mut path_builder = PathBuilder::new();
@@ -3805,7 +3953,7 @@ fn blit_marquee(
                     quality: tiny_skia::FilterQuality::Bilinear,
                     ..Default::default()
                 };
-                target.draw_pixmap(0, 0, emoji_pixmap.as_ref(), &paint, transform, None);
+                target.draw_pixmap(0, 0, emoji_pixmap.as_ref().as_ref(), &paint, transform, None);
 
                 let emoji_adv = if adv > 0.0 { adv } else { 128.0 } * scale;
                 x += emoji_adv;
@@ -3867,9 +4015,11 @@ fn blit_marquee(
             );
         }
 
-        font.set_variation(b"wght", FONT_WEIGHT);
-        for fallback in fallback_fonts.iter_mut() {
-            fallback.set_variation(b"wght", FONT_WEIGHT);
+        if custom_weight {
+            font.set_variation(b"wght", FONT_WEIGHT);
+            for fallback in fallback_fonts.iter_mut() {
+                fallback.set_variation(b"wght", FONT_WEIGHT);
+            }
         }
         x
     }
@@ -3924,23 +4074,24 @@ fn blit_marquee(
         )
     }
 
-
     fn cap_height(&self, size: f32) -> f32 {
-        let scale = size / self.font.units_per_em().unwrap_or(1000.0);
-        self.font
-            .outline(self.font.glyph_id('H'))
-            .map_or(size * 0.7, |outline| outline.bounds.height().abs() * scale)
+        size * self.cap_height_per_em
     }
 
     fn text_width_at(&mut self, text: &str, size: f32, weight: f32) -> f32 {
-        self.font.set_variation(b"wght", weight);
-        for fallback in &mut self.fallback_fonts {
-            fallback.set_variation(b"wght", weight);
+        let custom_weight = (weight - FONT_WEIGHT).abs() >= f32::EPSILON;
+        if custom_weight {
+            self.font.set_variation(b"wght", weight);
+            for fallback in &mut self.fallback_fonts {
+                fallback.set_variation(b"wght", weight);
+            }
         }
         let width = self.text_width(text, size);
-        self.font.set_variation(b"wght", FONT_WEIGHT);
-        for fallback in &mut self.fallback_fonts {
-            fallback.set_variation(b"wght", FONT_WEIGHT);
+        if custom_weight {
+            self.font.set_variation(b"wght", FONT_WEIGHT);
+            for fallback in &mut self.fallback_fonts {
+                fallback.set_variation(b"wght", FONT_WEIGHT);
+            }
         }
         width
     }
@@ -3948,11 +4099,7 @@ fn blit_marquee(
     fn center_text(&mut self, cx: f32, cy: f32, text: &str, size: f32, color: Rgb) {
         let x = (cx - self.text_width(text, size) / 2.0).round();
         let baseline = (cy + self.cap_height(size) / 2.0).round();
-        let mut path = PathBuilder::new();
-        self.append_text(&mut path, x, baseline, text, size, FONT_WEIGHT);
-        if let Some(path) = path.finish() {
-            self.fill(&path, color);
-        }
+        self.draw_text_on_main(x, baseline, text, size, FONT_WEIGHT, color);
     }
 
     /// Appends the glyph outlines of `text` at `weight` and returns the pen
@@ -3980,9 +4127,12 @@ fn blit_marquee(
         italic: bool,
     ) -> f32 {
         let slant = if italic { 0.22f32 } else { 0.0f32 };
-        self.font.set_variation(b"wght", weight);
-        for fallback in &mut self.fallback_fonts {
-            fallback.set_variation(b"wght", weight);
+        let custom_weight = (weight - FONT_WEIGHT).abs() >= f32::EPSILON;
+        if custom_weight {
+            self.font.set_variation(b"wght", weight);
+            for fallback in &mut self.fallback_fonts {
+                fallback.set_variation(b"wght", weight);
+            }
         }
         let mut previous: Option<(&FontVec, ab_glyph::GlyphId)> = None;
         for character in text.chars() {
@@ -4032,9 +4182,11 @@ fn blit_marquee(
                 previous = Some((font, id));
             }
         }
-        self.font.set_variation(b"wght", FONT_WEIGHT);
-        for fallback in &mut self.fallback_fonts {
-            fallback.set_variation(b"wght", FONT_WEIGHT);
+        if custom_weight {
+            self.font.set_variation(b"wght", FONT_WEIGHT);
+            for fallback in &mut self.fallback_fonts {
+                fallback.set_variation(b"wght", FONT_WEIGHT);
+            }
         }
         x
     }
@@ -4668,6 +4820,23 @@ fn icon_shapes(icon: Icon) -> Vec<Shape> {
                 shapes.push(Shape::Stroke(path));
             }
         }
+        Icon::Copy => {
+            if let Some(path) = build(&|path| {
+                let r = 2.0f32;
+                let k = r * (1.0 - 0.552_284_8);
+                path.push_path(&rounded_rect(-2.2, -3.2, 7.4, 8.0, r));
+                // Back sheet (same 9.6 x 11.2 size, cleanly separated from front edges)
+                path.move_to(-5.0, 3.2);
+                path.line_to(-5.4, 3.2);
+                path.cubic_to(-7.4 + k, 3.2, -7.4, 3.2 - k, -7.4, 1.2);
+                path.line_to(-7.4, -6.0);
+                path.cubic_to(-7.4, -8.0 + k, -7.4 + k, -8.0, -5.4, -8.0);
+                path.line_to(0.2, -8.0);
+                path.cubic_to(2.2 - k, -8.0, 2.2, -8.0 + k, 2.2, -6.0);
+            }) {
+                shapes.push(Shape::Stroke(path));
+            }
+        }
         Icon::Battery(percent) => {
             if let Some(path) = build(&|path| {
                 path.push_path(&rounded_rect(-8.5, -5.0, 6.5, 5.0, 1.8));
@@ -5146,17 +5315,18 @@ mod tests {
     #[test]
     fn test_cycling_clock_timing_and_fixed_slot_width() {
         let mut canvas = Canvas::new(2170, 60, 0x00dce6ff, None, None, None, None).unwrap();
-        let clock_data = status::ClockWidgetData {
-            time: "08:36".to_string(),
-            weekday: "Четверг".to_string(),
-            date: "29 октября".to_string(),
-        };
+        let clock_data = status::ClockWidgetData::default();
         let date_size = canvas.status_date_size;
-        let reserved_clock_w = canvas
-            .text_width("30 сентября", date_size)
-            .max(canvas.text_width("Понедельник", date_size))
-            .max(canvas.text_width("Воскресенье", date_size))
-            + 8.0;
+        let reserved_clock_w = if status::is_russian_locale() {
+            canvas
+                .text_width("30 сентября", date_size)
+                .max(canvas.text_width("Понедельник", date_size))
+                .max(canvas.text_width("Воскресенье", date_size))
+        } else {
+            canvas
+                .text_width("September 30", date_size)
+                .max(canvas.text_width("Wednesday", date_size))
+        } + 8.0;
         let slot_w = reserved_clock_w
             .max(canvas.text_width(&clock_data.time, date_size))
             .max(canvas.text_width(&clock_data.weekday, date_size))
@@ -5226,10 +5396,13 @@ mod tests {
             Some(12),
             Some(48),
             Some("RU"),
+            true,
             (0.0, 0.0),
             1000,
         );
         assert!(canvas.pixels.iter().any(|&pixel| pixel != 0));
+        assert!(canvas.status_copy_button.is_some());
+        assert!(canvas.status_keyboard_button.is_some());
         assert!(!needs_fast_anim, "Media playback should not force 60fps refresh; min_next_wake handles it at 250ms");
         assert_eq!(next_wake, Some(1250));
     }
@@ -5261,19 +5434,26 @@ mod tests {
             Some(10),
             Some(45),
             Some("EN"),
+            true,
             (0.0, 0.0),
             1000,
         );
         assert!(needs_fast1, "Long title marquee must trigger fast anim");
         assert!(canvas.idle_base_cache.is_some(), "Base cache must be created");
         assert!(canvas.idle_base_cache.as_ref().unwrap().key.has_media_capsule, "Media capsule flag must be set in key");
+        let cached_copy_rect = canvas.status_copy_button.expect("Copy rect must be recorded");
+        let cached_kbd_rect = canvas.status_keyboard_button.expect("Keyboard rect must be recorded");
+        assert!(
+            cached_copy_rect.1 + 15.0 <= cached_kbd_rect.0,
+            "Copy button must keep healthy separation before keyboard layout widget"
+        );
 
         // Verify capsule pixels exist in base cache pixmap
         let cached = canvas.idle_base_cache.as_ref().unwrap();
         let lit_cached = cached.pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(lit_cached > 100, "Base cache must have pre-rendered capsule pixels");
 
-        // Frame 2: Hit -> uses base cache directly
+        // Frame 2: Hit -> uses base cache directly and preserves hit rects
         let (needs_fast2, _) = canvas.idle_status_bar(
             None,
             false,
@@ -5294,10 +5474,13 @@ mod tests {
             Some(10),
             Some(45),
             Some("EN"),
+            true,
             (0.0, 0.0),
             1033,
         );
         assert!(needs_fast2, "Cache hit must still trigger fast anim for marquee");
+        assert_eq!(canvas.status_copy_button, Some(cached_copy_rect));
+        assert_eq!(canvas.status_keyboard_button, Some(cached_kbd_rect));
         let lit_frame2 = canvas.pixmap.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(lit_frame2 >= lit_cached, "Frame 2 must retain full capsule rendering");
     }
@@ -5323,10 +5506,12 @@ mod tests {
             Some(10),
             Some(52),
             Some("EN"),
+            false,
             (0.0, 0.0),
             1500,
         );
         assert!(needs_scroll, "Long title must trigger scrolling");
+        assert_eq!(canvas.status_copy_button, None);
     }
 
     #[test]
@@ -5349,6 +5534,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             (0.0, 0.0),
             1000,
         );
@@ -5357,6 +5543,12 @@ mod tests {
         let row_pixels = &canvas.pixels[row_start..row_start + 2170];
         let lit_count = row_pixels.iter().filter(|&&p| (p & 0x00ffffff) > 0).count();
         assert!(lit_count > 100, "Media full-height progress capsule must render visible pixels on y=10");
+
+        let (b_left, b_right) = canvas.media_capsule_rect.expect("media capsule rect must be recorded");
+        let needle_x = canvas.media_needle_x.expect("media needle x must be recorded");
+        assert!(needle_x >= b_left && needle_x <= b_right);
+        let expected_mid = (b_left + b_right) * 0.5;
+        assert!((needle_x - expected_mid).abs() < 2.0);
     }
 
     #[test]
@@ -5384,6 +5576,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             (0.0, 0.0),
             1000,
         );
@@ -5450,6 +5643,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             (0.0, 0.0),
             1000,
         );
@@ -5489,6 +5683,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             (0.0, 0.0),
             1000,
         );
@@ -5534,6 +5729,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             (0.0, 0.0),
             1000,
         );
@@ -5794,25 +5990,18 @@ mod tests {
     }
 
     #[test]
-    fn test_suggestions_layout_with_preview() {
+    fn test_suggestions_layout_without_preview_and_with_copy() {
         let candidates = vec!["геолокация".to_string(), "функция".to_string(), "программа".to_string()];
-        let layout = Layout::suggestions(2170, &candidates, "гео", true, Some(("Привет, текущая ", 16, 7)), &[]);
-        assert!(!layout.buttons.is_empty());
+        let layout_no_sel = Layout::suggestions(2170, &candidates, "гео", true, &[], false);
+        assert!(!layout_no_sel.buttons.is_empty());
+        assert_eq!(layout_no_sel.buttons[0].action, Action::Key(Key::Esc));
+        assert_eq!(layout_no_sel.buttons[1].action, Action::Suggestion(0));
+        assert!(!layout_no_sel.buttons.iter().any(|b| b.action == Action::CopySelected));
 
-        // Button 0 is the physical escape or dismiss button
+        let layout = Layout::suggestions(2170, &candidates, "гео", true, &[], true);
         assert_eq!(layout.buttons[0].action, Action::Key(Key::Esc));
+        assert_eq!(layout.buttons[1].action, Action::Suggestion(0));
 
-        // Button 1 is the preview capsule
-        assert_eq!(layout.buttons[1].action, Action::Preview);
-        if let Glyph::Preview { text, cursor_pos, prefix_len } = &layout.buttons[1].glyph {
-            assert_eq!(text, "Привет, текущая ");
-            assert_eq!(*cursor_pos, 16);
-            assert_eq!(*prefix_len, 7);
-        } else {
-            panic!("Expected Glyph::Preview");
-        }
-
-        // Remaining buttons are suggestions
         let sug_buttons: Vec<_> = layout.buttons.iter().filter_map(|b| {
             if let Action::Suggestion(idx) = b.action {
                 Some((idx, &b.glyph))
@@ -5824,9 +6013,10 @@ mod tests {
         assert_eq!(sug_buttons[0].0, 0);
         assert_eq!(sug_buttons[1].0, 1);
         assert_eq!(sug_buttons[2].0, 2);
+        assert!(layout.buttons.iter().any(|b| b.action == Action::CopySelected));
+        assert!(layout.buttons.iter().any(|b| b.action == Action::OpenColorPicker));
         assert_eq!(layout.buttons.last().unwrap().action, Action::ToggleEmojiStrip);
         assert!(matches!(layout.buttons.last().unwrap().glyph, Glyph::Icon(Icon::Emoji)));
-        assert!(layout.buttons.iter().any(|b| b.action == Action::OpenColorPicker));
     }
 
     #[test]
@@ -5836,8 +6026,9 @@ mod tests {
             "cargo build --release".to_string(),
             "first line\nsecond line".to_string(),
         ];
-        let layout = Layout::suggestions(2170, &[], "", true, None, &clip_items);
+        let layout = Layout::suggestions(2170, &[], "", true, &clip_items, true);
         assert!(!layout.buttons.is_empty());
+        assert!(layout.buttons.iter().any(|b| b.action == Action::CopySelected));
 
         let clip_buttons: Vec<_> = layout
             .buttons
@@ -5858,13 +6049,15 @@ mod tests {
     fn test_word_definition_rendering() {
         let mut canvas = Canvas::new(2170, 60, 0x00dce6ff, None, None, None, None).unwrap();
         let short_def = crate::lookup::WordDefinition::from_text("практичный — Деловитый, экономный");
-        let is_fast = canvas.word_definition(&short_def, 100, 1000, 1000, None);
+        let is_fast = canvas.word_definition(&short_def, 100, 1000, 1000, None, false);
         assert!(!is_fast, "Short definition fitting touchbar should not require fast marquee anim");
+        assert!(canvas.word_copy_button.is_none());
         assert!(canvas.pixels.iter().any(|&p| p != 0));
 
         let long_def = crate::lookup::WordDefinition::from_text("serendipity [en] — случайность — the occurrence and development of events by chance in a happy or beneficial way. Extremely long definition text that spans across multiple sentences and definitely exceeds the full width of the touchbar display.");
-        let is_fast_long = canvas.word_definition(&long_def, 100, 1000, 1000, None);
+        let is_fast_long = canvas.word_definition(&long_def, 100, 1000, 1000, None, true);
         assert!(is_fast_long, "Long definition overflowing touchbar must trigger marquee");
+        assert!(canvas.word_copy_button.is_some(), "Copy button must be shown on word definition when selected");
     }
 
     #[test]
@@ -6081,6 +6274,7 @@ mod tests {
             None,
             None,
             None,
+            false,
             (0.0, 0.0),
             1000,
         );

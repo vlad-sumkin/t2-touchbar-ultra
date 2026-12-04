@@ -1,63 +1,51 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use std::{
-    collections::HashMap,
-    fs::File,
-    io::{BufRead, BufReader, Write},
+    collections::{HashMap, HashSet, VecDeque},
+    io::Write,
     os::unix::net::UnixStream,
-    path::PathBuf,
     sync::mpsc,
     thread,
+    time::Duration,
 };
 
 use input_linux::Key;
 
 const MAX_CANDIDATES: usize = 6;
-const MAX_LOCAL_WORDS: usize = 200_000;
+const MAX_CACHE_ENTRIES: usize = 512;
+const WORKER_DEBOUNCE_MS: u64 = 45;
 
-// Embedded fallbacks for common words in case dictionary files are missing
-const EMBEDDED_RU_WORDS: &[&str] = &[
-    "что", "это", "как", "мне", "меня", "все", "она", "тебя", "если", "тебе",
-    "только", "теперь", "даже", "знаю", "может", "здесь", "сейчас", "очень",
-    "когда", "будет", "просто", "почему", "потом", "тоже", "хочу", "было",
-    "сказать", "привет", "спасибо", "пожалуйста", "программа", "программист",
-    "система", "работа", "компьютер", "хорошо", "отлично", "человек", "время",
-    "дело", "жизнь", "день", "друг", "вопрос", "дом", "город", "машина",
-    "деньги", "решение", "возможность", "результат", "разговор", "понедельник",
-    "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье",
-];
-
-const EMBEDDED_EN_WORDS: &[&str] = &[
-    "you", "the", "that", "what", "this", "have", "your", "with", "just",
-    "from", "they", "will", "like", "know", "about", "there", "here", "would",
-    "think", "time", "really", "when", "some", "good", "people", "want",
-    "hello", "thanks", "thank", "please", "program", "project", "system",
-    "computer", "developer", "work", "great", "today", "tomorrow", "yesterday",
-    "problem", "question", "friend", "house", "night", "morning", "afternoon",
-];
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CacheKey {
+    lang: &'static str,
+    is_next_word: bool,
+    query: String,
+}
 
 pub struct WorkerRequest {
     pub query: String,
     pub is_next_word: bool,
     pub prev_word: String,
-    pub lang: String,
+    pub lang: &'static str,
 }
 
 pub struct WorkerResponse {
     pub query: String,
     pub is_next_word: bool,
     pub prev_word: String,
+    pub lang: &'static str,
     pub candidates: Vec<String>,
 }
 
+/// Pure online predictive typing engine backed by a coalescing background worker
+/// and a bounded in-memory LRU-like cache. Performs zero disk I/O or linear scans
+/// on the main thread.
 pub struct Predictor {
-    ru_words: Vec<String>,
-    en_words: Vec<String>,
-    ru_bigrams: HashMap<String, Vec<String>>,
-    en_bigrams: HashMap<String, Vec<String>>,
     worker_tx: mpsc::Sender<WorkerRequest>,
     worker_rx: mpsc::Receiver<WorkerResponse>,
-    cache: HashMap<String, Vec<String>>,
+    cache: HashMap<CacheKey, Vec<String>>,
+    cache_order: VecDeque<CacheKey>,
+    in_flight: HashSet<CacheKey>,
 }
 
 impl Predictor {
@@ -66,14 +54,6 @@ impl Predictor {
         let (resp_tx, resp_rx) = mpsc::channel::<WorkerResponse>();
         let (wake_reader, wake_writer) = UnixStream::pair().expect("create predict wake socket pair");
 
-        // Load local dictionaries
-        let dict_dir = Self::find_dict_dir();
-        let ru_words = Self::load_word_list(dict_dir.as_deref().map(|p| p.join("ru.txt")), EMBEDDED_RU_WORDS);
-        let en_words = Self::load_word_list(dict_dir.as_deref().map(|p| p.join("en.txt")), EMBEDDED_EN_WORDS);
-        let ru_bigrams = Self::load_bigrams(dict_dir.as_deref().map(|p| p.join("ru_bigrams.txt")));
-        let en_bigrams = Self::load_bigrams(dict_dir.as_deref().map(|p| p.join("en_bigrams.txt")));
-
-        // Spawn background worker for online suggestions
         thread::Builder::new()
             .name("t2-predict-worker".into())
             .spawn(move || {
@@ -83,152 +63,127 @@ impl Predictor {
 
         (
             Self {
-                ru_words,
-                en_words,
-                ru_bigrams,
-                en_bigrams,
                 worker_tx: req_tx,
                 worker_rx: resp_rx,
-                cache: HashMap::new(),
+                cache: HashMap::with_capacity(64),
+                cache_order: VecDeque::with_capacity(64),
+                in_flight: HashSet::with_capacity(16),
             },
             wake_reader,
         )
     }
 
-    fn find_dict_dir() -> Option<PathBuf> {
-        let mut candidates = Vec::new();
-        if let Some(env_dir) = std::env::var_os("T2_TOUCHBAR_ULTRA_DICT") {
-            candidates.push(PathBuf::from(env_dir));
+    fn insert_cache(&mut self, key: CacheKey, candidates: Vec<String>) {
+        if !self.cache.contains_key(&key) {
+            if self.cache_order.len() >= MAX_CACHE_ENTRIES
+                && let Some(oldest) = self.cache_order.pop_front()
+            {
+                self.cache.remove(&oldest);
+            }
+            self.cache_order.push_back(key.clone());
         }
-        candidates.push(PathBuf::from("./dict"));
-        candidates.push(PathBuf::from("/usr/share/t2-touchbar-ultra/dict"));
-        candidates.into_iter().find(|p| p.is_dir())
+        self.cache.insert(key, candidates);
     }
 
-    fn load_word_list(path: Option<PathBuf>, fallback: &[&str]) -> Vec<String> {
-        if let Some(p) = path
-            && let Ok(file) = File::open(&p)
-        {
-            let reader = BufReader::new(file);
-            let words: Vec<String> = reader
-                .lines()
-                .filter_map(Result::ok)
-                .map(|line| line.trim().to_lowercase())
-                .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_alphabetic() || c == '-'))
-                .take(MAX_LOCAL_WORDS)
-                .collect();
-            if !words.is_empty() {
-                return words;
-            }
-        }
-        fallback.iter().map(|&s| s.to_string()).collect()
-    }
-
-    fn load_bigrams(path: Option<PathBuf>) -> HashMap<String, Vec<String>> {
-        let mut map = HashMap::new();
-        if let Some(p) = path
-            && let Ok(file) = File::open(&p)
-        {
-            let reader = BufReader::new(file);
-            for line in reader.lines().filter_map(Result::ok) {
-                let parts: Vec<&str> = line.split('\t').map(str::trim).filter(|s| !s.is_empty()).collect();
-                if parts.len() >= 2 {
-                    let word = parts[0].to_lowercase();
-                    let nexts = parts[1..].iter().map(|s| s.to_string()).collect();
-                    map.insert(word, nexts);
-                }
-            }
-        }
-        map
+    #[cfg(test)]
+    pub fn seed_cache(&mut self, lang: &'static str, is_next_word: bool, query: &str, candidates: Vec<String>) {
+        self.insert_cache(
+            CacheKey {
+                lang,
+                is_next_word,
+                query: query.to_lowercase(),
+            },
+            candidates,
+        );
     }
 
     /// Process any online responses that arrived via background worker.
     pub fn poll_responses(&mut self) -> bool {
         let mut updated = false;
         while let Ok(resp) = self.worker_rx.try_recv() {
-            let key = if resp.is_next_word {
-                format!("next:{}", resp.prev_word)
-            } else {
-                resp.query.clone()
+            let key = CacheKey {
+                lang: resp.lang,
+                is_next_word: resp.is_next_word,
+                query: if resp.is_next_word {
+                    resp.prev_word
+                } else {
+                    resp.query
+                },
             };
-            self.cache.insert(key, resp.candidates);
+            self.in_flight.remove(&key);
+            self.insert_cache(key, resp.candidates);
             updated = true;
         }
         updated
     }
 
-    /// Get combined predictive suggestions for current typed prefix and previous word.
-    pub fn suggest(&mut self, prefix: &str, prev_word: Option<&str>, layout: &str) -> Vec<String> {
-        let is_ru = layout.trim().eq_ignore_ascii_case("RU");
-        let lang = if is_ru { "ru" } else { "en" };
-        let mut results = Vec::new();
+    /// Returns whether an online lookup is currently pending for the given context.
+    pub fn is_pending(&self, prefix: &str, prev_word: Option<&str>, layout: &str) -> bool {
+        let lang = if layout.trim().eq_ignore_ascii_case("RU") { "ru" } else { "en" };
+        let prefix_clean = prefix.trim().to_lowercase();
+        if prefix_clean.is_empty() {
+            let Some(prev) = prev_word else { return false };
+            let prev_clean = prev.trim().to_lowercase();
+            if prev_clean.is_empty() {
+                return false;
+            }
+            self.in_flight.contains(&CacheKey {
+                lang,
+                is_next_word: true,
+                query: prev_clean,
+            })
+        } else {
+            self.in_flight.contains(&CacheKey {
+                lang,
+                is_next_word: false,
+                query: prefix_clean,
+            })
+        }
+    }
 
+    /// Get online predictive suggestions for current typed prefix and previous word.
+    /// Returns cached results immediately in O(1) and dispatches a coalesced async
+    /// lookup when not yet cached.
+    pub fn suggest(&mut self, prefix: &str, prev_word: Option<&str>, layout: &str) -> Vec<String> {
+        let lang: &'static str = if layout.trim().eq_ignore_ascii_case("RU") {
+            "ru"
+        } else {
+            "en"
+        };
         let prefix_clean = prefix.trim().to_lowercase();
 
         if prefix_clean.is_empty() {
-            // Next-word prediction mode!
+            let mut results = Vec::new();
             if let Some(prev) = prev_word {
                 let prev_clean = prev.trim().to_lowercase();
                 if !prev_clean.is_empty() {
-                    // Extract last word for local bigram lookup
-                    let last_word = prev_clean.split_whitespace().last().unwrap_or(&prev_clean);
-                    let bigrams = if is_ru { &self.ru_bigrams } else { &self.en_bigrams };
-                    if let Some(nexts) = bigrams.get(last_word) {
-                        for word in nexts {
-                            if !results.contains(word) {
-                                results.push(word.clone());
-                            }
-                        }
-                    }
-
-                    // Check cache for online next words
-                    let cache_key = format!("next:{prev_clean}");
-                    if let Some(cached) = self.cache.get(&cache_key) {
-                        for word in cached {
-                            if !results.contains(word) && results.len() < MAX_CANDIDATES {
-                                results.push(word.clone());
-                            }
-                        }
-                    } else {
-                        // Request background online next-word prediction using full context
+                    let key = CacheKey {
+                        lang,
+                        is_next_word: true,
+                        query: prev_clean.clone(),
+                    };
+                    if let Some(cached) = self.cache.get(&key) {
+                        results.extend(cached.iter().take(MAX_CANDIDATES).cloned());
+                    } else if self.in_flight.insert(key) {
                         let _ = self.worker_tx.send(WorkerRequest {
                             query: format!("{prev_clean} "),
                             is_next_word: true,
-                            prev_word: prev_clean.clone(),
-                            lang: lang.to_string(),
+                            prev_word: prev_clean,
+                            lang,
                         });
-                    }
-
-                    // If still empty (waiting for online worker), provide high-probability smart next words
-                    // so the Touch Bar ALWAYS displays next-word options immediately without disappearing!
-                    if results.is_empty() {
-                        let fallbacks = if is_ru {
-                            &["и", "в", "не", "на", "что", "для"][..]
-                        } else {
-                            &["and", "the", "to", "in", "is", "for"][..]
-                        };
-                        for &word in fallbacks {
-                            results.push(word.to_string());
-                        }
                     }
                 }
             }
 
-            // If beginning of a new sentence, capitalize suggestions
-            let is_sentence_start = prev_word.map_or(false, |pw| {
+            let is_sentence_start = prev_word.is_some_and(|pw| {
                 let trimmed = pw.trim_end();
                 trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?')
             });
             if is_sentence_start {
-                results = results.into_iter().map(|w| {
-                    let mut chars = w.chars();
-                    match chars.next() {
-                        None => String::new(),
-                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                    }
-                }).collect();
+                for word in &mut results {
+                    capitalize_in_place(word);
+                }
             }
-
             return results;
         }
 
@@ -237,152 +192,84 @@ impl Predictor {
             return Vec::new();
         }
 
-        let dict = if is_ru { &self.ru_words } else { &self.en_words };
-
-        // 1. Online cached results first (ranked by real-world popularity by Yandex/Google)
-        if let Some(cached) = self.cache.get(&prefix_clean) {
-            for word in cached {
-                if !results.contains(word) {
-                    results.push(word.clone());
-                    if results.len() >= MAX_CANDIDATES {
-                        break;
-                    }
-                }
-            }
-        }
-
-        // 2. Exact prefix matching from local dictionary with stem diversity
-        // Avoid filling all candidate slots with near-identical case inflections of one word
-        let mut deferred_inflections = Vec::new();
-        for word in dict {
-            if word.starts_with(&prefix_clean) {
-                if results.contains(word) {
-                    continue;
-                }
-                // Check if we already have a word with the exact same base stem
-                let is_inflection = results.iter().any(|existing| {
-                    let w_chars: Vec<char> = word.chars().collect();
-                    let e_chars: Vec<char> = existing.chars().collect();
-                    if (w_chars.len() as isize - e_chars.len() as isize).abs() <= 2 {
-                        let min_len = w_chars.len().min(e_chars.len());
-                        if min_len >= 4 {
-                            let common = w_chars.iter().zip(e_chars.iter()).take_while(|(a, b)| a == b).count();
-                            return common >= min_len - 1;
-                        }
-                    }
-                    false
+        let key = CacheKey {
+            lang,
+            is_next_word: false,
+            query: prefix_clean.clone(),
+        };
+        let mut results = if let Some(cached) = self.cache.get(&key) {
+            cached.iter().take(MAX_CANDIDATES).cloned().collect()
+        } else {
+            if self.in_flight.insert(key) {
+                let _ = self.worker_tx.send(WorkerRequest {
+                    query: prefix_clean.clone(),
+                    is_next_word: false,
+                    prev_word: prev_word.unwrap_or("").to_lowercase(),
+                    lang,
                 });
-
-                if is_inflection {
-                    deferred_inflections.push(word.clone());
-                } else {
-                    results.push(word.clone());
-                    if results.len() >= MAX_CANDIDATES {
-                        break;
-                    }
-                }
             }
-        }
-
-        // If we still have slots available, add deferred inflections
-        if results.len() < MAX_CANDIDATES {
-            for word in deferred_inflections {
-                if !results.contains(&word) {
-                    results.push(word);
-                    if results.len() >= MAX_CANDIDATES {
-                        break;
-                    }
+            // Instant zero-flicker prefix filtering from any shorter cached online prefix
+            let mut fallback = Vec::new();
+            let mut shorter = prefix_clean.as_str();
+            while let Some((idx, _)) = shorter.char_indices().next_back() {
+                shorter = &shorter[..idx];
+                if shorter.chars().count() < 3 {
+                    break;
                 }
-            }
-        }
-
-        // 3. Fuzzy typo-tolerant matching if not enough exact candidates
-        if results.len() < MAX_CANDIDATES && prefix_clean.chars().count() >= 3 {
-            let p_len = prefix_clean.chars().count();
-            let max_dist = if p_len >= 6 { 2 } else { 1 };
-            let first_char = prefix_clean.chars().next().unwrap();
-
-            let mut fuzzy_candidates: Vec<(usize, String)> = Vec::new();
-
-            for word in dict {
-                if results.contains(word) {
-                    continue;
-                }
-                let w_len = word.chars().count();
-                if w_len < p_len.saturating_sub(1) {
-                    continue;
-                }
-                let w_first = word.chars().next().unwrap();
-                if w_first != first_char && p_len < 4 {
-                    continue;
-                }
-
-                // Check prefix of same length as typed
-                let w_sub: String = word.chars().take(p_len).collect();
-                let dist = damerau_levenshtein(&prefix_clean, &w_sub);
-                if dist <= max_dist {
-                    fuzzy_candidates.push((dist, word.clone()));
-                    if fuzzy_candidates.len() >= 20 {
-                        break;
-                    }
-                    continue;
-                }
-
-                // Check prefix one char longer (for missing letter typos like 'програма' -> 'программа')
-                if w_len >= p_len + 1 {
-                    let w_sub_plus: String = word.chars().take(p_len + 1).collect();
-                    let dist_plus = damerau_levenshtein(&prefix_clean, &w_sub_plus);
-                    if dist_plus <= max_dist {
-                        fuzzy_candidates.push((dist_plus, word.clone()));
-                        if fuzzy_candidates.len() >= 20 {
-                            break;
+                let prev_key = CacheKey {
+                    lang,
+                    is_next_word: false,
+                    query: shorter.to_owned(),
+                };
+                if let Some(cached) = self.cache.get(&prev_key) {
+                    for w in cached {
+                        if w.starts_with(&prefix_clean) && !fallback.contains(w) {
+                            fallback.push(w.clone());
+                            if fallback.len() >= MAX_CANDIDATES {
+                                break;
+                            }
                         }
                     }
-                }
-            }
-
-            fuzzy_candidates.sort_by_key(|(dist, _)| *dist);
-            for (_, word) in fuzzy_candidates {
-                if !results.contains(&word) {
-                    results.push(word);
-                    if results.len() >= MAX_CANDIDATES {
+                    if !fallback.is_empty() {
                         break;
                     }
                 }
             }
-        }
+            fallback
+        };
 
-        // 4. Always queue async request for online completions if not cached yet
-        if prefix_clean.chars().count() >= 3 && !self.cache.contains_key(&prefix_clean) {
-            let _ = self.worker_tx.send(WorkerRequest {
-                query: prefix_clean.clone(),
-                is_next_word: false,
-                prev_word: prev_word.unwrap_or("").to_lowercase(),
-                lang: lang.to_string(),
-            });
-        }
-
-        // 5. Adapt casing to match user's typed prefix (TitleCase or ALL CAPS)
-        let is_title_case = prefix.chars().next().map_or(false, |c| c.is_uppercase());
-        let is_all_caps = !prefix.is_empty() && prefix.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+        // Adapt casing to match user's typed prefix (TitleCase or ALL CAPS)
+        let is_title_case = prefix.chars().next().is_some_and(char::is_uppercase);
+        let is_all_caps = !prefix.is_empty()
+            && prefix.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
 
         if is_all_caps && prefix.chars().count() >= 2 {
-            results = results.into_iter().map(|w| w.to_uppercase()).collect();
+            for w in &mut results {
+                *w = w.to_uppercase();
+            }
         } else if is_title_case {
-            results = results.into_iter().map(|w| {
-                let mut chars = w.chars();
-                match chars.next() {
-                    None => String::new(),
-                    Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                }
-            }).collect();
+            for w in &mut results {
+                capitalize_in_place(w);
+            }
         }
 
         results
     }
 }
 
-/// Calculate Damerau-Levenshtein distance (insertions, deletions, substitutions, transpositions).
+fn capitalize_in_place(word: &mut String) {
+    let mut chars = word.chars();
+    if let Some(first) = chars.next() {
+        let mut out = String::with_capacity(word.len() + 2);
+        for c in first.to_uppercase() {
+            out.push(c);
+        }
+        out.push_str(chars.as_str());
+        *word = out;
+    }
+}
+
+/// Calculate Damerau-Levenshtein distance using a single flat buffer.
 pub fn damerau_levenshtein(s1: &str, s2: &str) -> usize {
     let s1_chars: Vec<char> = s1.chars().collect();
     let s2_chars: Vec<char> = s2.chars().collect();
@@ -396,58 +283,78 @@ pub fn damerau_levenshtein(s1: &str, s2: &str) -> usize {
         return len1;
     }
 
-    let mut d = vec![vec![0usize; len2 + 1]; len1 + 1];
+    let stride = len2 + 1;
+    let mut d = vec![0usize; (len1 + 1) * stride];
 
     for i in 0..=len1 {
-        d[i][0] = i;
+        d[i * stride] = i;
     }
     for j in 0..=len2 {
-        d[0][j] = j;
+        d[j] = j;
     }
 
     for i in 1..=len1 {
+        let row = i * stride;
+        let prev_row = (i - 1) * stride;
         for j in 1..=len2 {
-            let cost = if s1_chars[i - 1] == s2_chars[j - 1] { 0 } else { 1 };
-            d[i][j] = std::cmp::min(
-                std::cmp::min(d[i - 1][j] + 1, d[i][j - 1] + 1),
-                d[i - 1][j - 1] + cost,
-            );
+            let cost = usize::from(s1_chars[i - 1] != s2_chars[j - 1]);
+            let mut val = (d[prev_row + j] + 1)
+                .min(d[row + j - 1] + 1)
+                .min(d[prev_row + j - 1] + cost);
             if i > 1
                 && j > 1
                 && s1_chars[i - 1] == s2_chars[j - 2]
                 && s1_chars[i - 2] == s2_chars[j - 1]
             {
-                d[i][j] = std::cmp::min(d[i][j], d[i - 2][j - 2] + cost);
+                val = val.min(d[(i - 2) * stride + j - 2] + cost);
             }
+            d[row + j] = val;
         }
     }
 
-    d[len1][len2]
+    d[len1 * stride + len2]
 }
 
-/// Background loop that performs curl queries without blocking the main rendering thread.
+/// Background loop that coalesces bursts of typing requests with a brief debounce
+/// and performs online suggest queries without blocking the main thread.
 fn worker_loop(
     rx: mpsc::Receiver<WorkerRequest>,
     tx: mpsc::Sender<WorkerResponse>,
     mut wake_writer: UnixStream,
 ) {
-    while let Ok(req) = rx.recv() {
+    let debounce = Duration::from_millis(WORKER_DEBOUNCE_MS);
+    while let Ok(mut req) = rx.recv() {
+        // Brief debounce + drain so rapid typing only queries the latest prefix.
+        loop {
+            match rx.recv_timeout(debounce) {
+                Ok(newer) => req = newer,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+        while let Ok(newer) = rx.try_recv() {
+            req = newer;
+        }
+
         let candidates = if req.is_next_word {
-            fetch_online_next_words(&req.prev_word, &req.lang)
+            fetch_online_next_words(&req.prev_word, req.lang)
         } else {
-            fetch_online_completions(&req.query, &req.lang)
+            fetch_online_completions(&req.query, req.lang)
         };
 
-        if !candidates.is_empty() {
-            let _ = tx.send(WorkerResponse {
+        if tx
+            .send(WorkerResponse {
                 query: req.query,
                 is_next_word: req.is_next_word,
                 prev_word: req.prev_word,
+                lang: req.lang,
                 candidates,
-            });
-            // Wake up main thread's poll
-            let _ = wake_writer.write_all(&[1]);
+            })
+            .is_err()
+        {
+            break;
         }
+        let _ = wake_writer.write_all(&[1]);
     }
 }
 
@@ -928,59 +835,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_predict_local_words() {
+    fn test_predict_online_only_cache_and_prefix_filter() {
         let (mut predictor, _) = Predictor::new();
 
-        // Prefixes under 3 letters must return empty suggestions
+        // Prefixes under 3 letters must return empty suggestions without queuing
         assert!(predictor.suggest("п", None, "RU").is_empty());
         assert!(predictor.suggest("пр", None, "RU").is_empty());
         assert!(predictor.suggest("p", None, "EN").is_empty());
         assert!(predictor.suggest("pr", None, "EN").is_empty());
 
+        // Populate online cache directly (no offline dict files exist)
+        predictor.insert_cache(
+            CacheKey {
+                lang: "ru",
+                is_next_word: false,
+                query: "прив".into(),
+            },
+            vec!["привет".into(), "привычка".into(), "приветствие".into()],
+        );
         let ru_res = predictor.suggest("прив", None, "RU");
-        assert!(!ru_res.is_empty());
-        assert!(ru_res.contains(&"привет".to_string()));
+        assert_eq!(ru_res, vec!["привет", "привычка", "приветствие"]);
 
-        let geo_res = predictor.suggest("геолок", None, "RU");
-        assert!(!geo_res.is_empty());
-        assert!(geo_res.contains(&"геолокация".to_string()));
+        // Shorter-prefix cached fallback gives instant zero-flicker filtering for "приве"
+        let narrowed = predictor.suggest("приве", None, "RU");
+        assert_eq!(narrowed, vec!["привет", "приветствие"]);
 
-        let func_res = predictor.suggest("функц", None, "RU");
-        assert!(!func_res.is_empty());
-        assert!(func_res.contains(&"функция".to_string()));
-
-        let en_res = predictor.suggest("prog", None, "EN");
-        assert!(!en_res.is_empty());
-        assert!(en_res.contains(&"program".to_string()));
-    }
-
-    #[test]
-    fn test_predict_typo_fuzzy_match() {
-        let (mut predictor, _) = Predictor::new();
-        // Typo: 'функцы' -> should suggest 'функция' or 'функции'
-        let func_typo = predictor.suggest("функцы", None, "RU");
-        assert!(!func_typo.is_empty());
-        assert!(func_typo.iter().any(|w| w.starts_with("функци")));
-
-        // Typo: 'геолокацыя' -> should suggest 'геолокация'
-        let geo_typo = predictor.suggest("геолокацыя", None, "RU");
-        assert!(!geo_typo.is_empty());
-        assert!(geo_typo.contains(&"геолокация".to_string()));
-
-        // Typo: 'функиця' -> transposition typo, should suggest 'функция'
-        let trans_typo = predictor.suggest("функиця", None, "RU");
-        assert!(!trans_typo.is_empty());
-        assert!(trans_typo.contains(&"функция".to_string()));
-
-        // Typo: 'програма' -> should suggest 'программа'
-        let prog_typo = predictor.suggest("програма", None, "RU");
-        assert!(!prog_typo.is_empty());
-        assert!(prog_typo.contains(&"программа".to_string()));
-
-        // Typo: 'functin' -> should suggest 'function'
-        let en_typo = predictor.suggest("functin", None, "EN");
-        assert!(!en_typo.is_empty());
-        assert!(en_typo.contains(&"function".to_string()));
+        // Different layouts have independent cache keys
+        assert!(predictor.suggest("прив", None, "EN").is_empty());
     }
 
     #[test]
@@ -993,33 +874,56 @@ mod tests {
     }
 
     #[test]
-    fn test_predict_next_words() {
+    fn test_predict_next_words_online_cache() {
         let (mut predictor, _) = Predictor::new();
+        predictor.insert_cache(
+            CacheKey {
+                lang: "ru",
+                is_next_word: true,
+                query: "привет".into(),
+            },
+            vec!["как".into(), "всем".into()],
+        );
         let ru_next = predictor.suggest("", Some("привет"), "RU");
-        assert!(!ru_next.is_empty());
-        assert!(ru_next.contains(&"как дела".to_string()) || ru_next.contains(&"всем".to_string()));
+        assert_eq!(ru_next, vec!["как", "всем"]);
 
-        let en_next = predictor.suggest("", Some("how"), "EN");
-        assert!(!en_next.is_empty());
-        assert!(en_next.contains(&"are you".to_string()) || en_next.contains(&"to".to_string()));
-
-        // Sentence start capitalized next words
+        // Sentence start capitalizes online next words
+        predictor.insert_cache(
+            CacheKey {
+                lang: "ru",
+                is_next_word: true,
+                query: "конец.".into(),
+            },
+            vec!["сегодня".into()],
+        );
         let sentence_next = predictor.suggest("", Some("конец."), "RU");
-        assert!(!sentence_next.is_empty());
-        let first_char = sentence_next[0].chars().next().unwrap();
-        assert!(first_char.is_uppercase());
+        assert_eq!(sentence_next, vec!["Сегодня"]);
     }
 
     #[test]
     fn test_predict_casing_adaptation() {
         let (mut predictor, _) = Predictor::new();
+        predictor.insert_cache(
+            CacheKey {
+                lang: "ru",
+                is_next_word: false,
+                query: "прив".into(),
+            },
+            vec!["привет".into()],
+        );
         let title_res = predictor.suggest("Прив", None, "RU");
-        assert!(!title_res.is_empty());
-        assert!(title_res[0].starts_with('П'));
+        assert_eq!(title_res, vec!["Привет"]);
 
+        predictor.insert_cache(
+            CacheKey {
+                lang: "ru",
+                is_next_word: false,
+                query: "функц".into(),
+            },
+            vec!["функция".into()],
+        );
         let caps_res = predictor.suggest("ФУНКЦ", None, "RU");
-        assert!(!caps_res.is_empty());
-        assert_eq!(caps_res[0], caps_res[0].to_uppercase());
+        assert_eq!(caps_res, vec!["ФУНКЦИЯ"]);
     }
 
     #[test]

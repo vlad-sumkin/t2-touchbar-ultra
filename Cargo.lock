@@ -1666,7 +1666,6 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "t2-touchbar-ultra",
- "toml 0.8.23",
 ]
 
 [[package]]

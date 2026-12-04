@@ -18,11 +18,11 @@ impl Lang {
                 _ => {}
             }
         }
-        let lc = std::env::var("LC_ALL")
-            .or_else(|_| std::env::var("LANG"))
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if lc.starts_with("ru") { Self::Ru } else { Self::En }
+        if t2_touchbar_ultra::status::is_russian_locale() {
+            Self::Ru
+        } else {
+            Self::En
+        }
     }
 
     pub fn toggle(self) -> Self {

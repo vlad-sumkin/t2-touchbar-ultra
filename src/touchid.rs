@@ -55,9 +55,12 @@ pub fn watch() -> Result<(Receiver<TouchIdState>, UnixStream)> {
         .name("touch-id-signals".to_owned())
         .spawn(move || {
             loop {
-                if let Err(error) = listen(&sender, &mut wake_writer) {
-                    eprintln!("t2-touchbar-ultra: Touch ID signal listener: {error:#}");
-                    thread::sleep(std::time::Duration::from_secs(2));
+                match listen(&sender, &mut wake_writer) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        eprintln!("t2-touchbar-ultra: Touch ID signal listener: {error:#}");
+                        thread::sleep(std::time::Duration::from_secs(2));
+                    }
                 }
             }
         })?;

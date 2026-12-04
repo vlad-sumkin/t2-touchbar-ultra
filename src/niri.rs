@@ -7,8 +7,8 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
-        Arc,
+        mpsc::{self, Receiver, Sender},
+        Arc, OnceLock,
     },
     thread,
     time::Duration,
@@ -120,6 +120,7 @@ pub enum NiriStreamEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NiriEvent {
     Window(Option<ActiveWindow>),
+    Windows(Vec<NiriWindowItem>),
     Layout(Option<String>),
     Workspace(Option<WorkspaceInfo>),
 }
@@ -287,27 +288,93 @@ pub fn query_windows() -> Vec<NiriWindowItem> {
     Vec::new()
 }
 
-pub fn focus_window(id: u64) {
-    let _ = Command::new("niri")
-        .args(["msg", "action", "focus-window", "--id", &id.to_string()])
-        .spawn();
+enum NiriAction {
+    FocusWindow(u64),
+    FocusWorkspace(u32),
+    SwitchLayoutNext,
 }
 
-#[allow(dead_code)]
-pub fn close_window(id: u64) {
-    let _ = Command::new("niri")
-        .args(["msg", "action", "close-window", "--id", &id.to_string()])
-        .spawn();
+static ACTION_TX: OnceLock<Sender<NiriAction>> = OnceLock::new();
+
+fn action_sender() -> &'static Sender<NiriAction> {
+    ACTION_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<NiriAction>();
+        let _ = thread::Builder::new()
+            .name("niri-actions".to_owned())
+            .spawn(move || {
+                while let Ok(action) = rx.recv() {
+                    match action {
+                        NiriAction::FocusWindow(id) => {
+                            let _ = Command::new("niri")
+                                .args(["msg", "action", "focus-window", "--id", &id.to_string()])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                        NiriAction::FocusWorkspace(idx) => {
+                            let _ = Command::new("niri")
+                                .args(["msg", "action", "focus-workspace", &idx.to_string()])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                        NiriAction::SwitchLayoutNext => {
+                            let _ = Command::new("niri")
+                                .args(["msg", "action", "switch-layout", "next"])
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+pub fn focus_window(id: u64) {
+    let _ = action_sender().send(NiriAction::FocusWindow(id));
 }
 
 pub fn focus_workspace(idx: u32) {
-    let _ = Command::new("niri")
-        .args(["msg", "action", "focus-workspace", &idx.to_string()])
-        .spawn();
+    let _ = action_sender().send(NiriAction::FocusWorkspace(idx));
+}
+
+pub fn switch_keyboard_layout_next() {
+    let _ = action_sender().send(NiriAction::SwitchLayoutNext);
 }
 
 pub fn parse_stream_event(line: &str) -> Option<NiriStreamEvent> {
     serde_json::from_str(line).ok()
+}
+
+fn sorted_window_list(windows: &HashMap<u64, NiriWindowItem>) -> Vec<NiriWindowItem> {
+    let mut list: Vec<NiriWindowItem> = windows.values().cloned().collect();
+    list.sort_by_key(|w| {
+        (
+            w.layout.as_ref().and_then(|l| l.pos_in_scrolling_layout).map(|p| p.0).unwrap_or(usize::MAX),
+            w.layout.as_ref().and_then(|l| l.pos_in_scrolling_layout).map(|p| p.1).unwrap_or(usize::MAX),
+            w.id,
+        )
+    });
+    list
+}
+
+fn sync_windows_list(
+    last_windows: &mut Vec<NiriWindowItem>,
+    windows: &HashMap<u64, NiriWindowItem>,
+    sender: &mpsc::Sender<NiriEvent>,
+    wake_writer: &mut UnixStream,
+) -> bool {
+    let sorted = sorted_window_list(windows);
+    if sorted != *last_windows {
+        *last_windows = sorted.clone();
+        if sender.send(NiriEvent::Windows(sorted)).is_err() {
+            return false;
+        }
+        let _ = wake_writer.write_all(&[1]);
+    }
+    true
 }
 
 fn sync_workspace_info(
@@ -328,16 +395,6 @@ fn sync_workspace_info(
     true
 }
 
-fn refresh_workspaces_from_niri(workspaces: &mut HashMap<u64, NiriWorkspaceItem>) {
-    let (_, items) = query_workspaces();
-    if !items.is_empty() {
-        workspaces.clear();
-        for w in items {
-            workspaces.insert(w.id, w);
-        }
-    }
-}
-
 impl NiriWatcher {
     pub fn spawn() -> Result<(Self, UnixStream)> {
         let (sender, results) = mpsc::channel();
@@ -349,16 +406,25 @@ impl NiriWatcher {
             .name("niri-watcher".to_owned())
             .spawn(move || {
                 let (initial_ws, initial_items) = query_workspaces();
+                let initial_windows = query_windows();
                 let mut last_window = query_focused_window();
                 let mut last_layout = query_keyboard_layout();
                 let mut last_workspace = initial_ws;
+                let mut last_windows = initial_windows.clone();
                 let _ = sender.send(NiriEvent::Window(last_window.clone()));
+                let _ = sender.send(NiriEvent::Windows(initial_windows.clone()));
                 let _ = sender.send(NiriEvent::Layout(last_layout.clone()));
                 let _ = sender.send(NiriEvent::Workspace(last_workspace));
                 let _ = wake_writer.write_all(&[1]);
 
-                let mut windows: HashMap<u64, (Option<String>, Option<String>, Option<u32>)> = HashMap::new();
+                let mut windows: HashMap<u64, NiriWindowItem> = HashMap::new();
                 let mut focused_id: Option<u64> = None;
+                for w in initial_windows {
+                    if w.is_focused {
+                        focused_id = Some(w.id);
+                    }
+                    windows.insert(w.id, w);
+                }
                 let mut layout_names: Vec<String> = Vec::new();
                 let mut workspaces: HashMap<u64, NiriWorkspaceItem> = HashMap::new();
                 for w in initial_items {
@@ -400,7 +466,6 @@ impl NiriWatcher {
                                 }
                                 NiriStreamEvent::WorkspaceActivated { id, focused } => {
                                     if focused {
-                                        refresh_workspaces_from_niri(&mut workspaces);
                                         let target_output = workspaces.get(&id).and_then(|w| w.output.clone());
                                         for w in workspaces.values_mut() {
                                             if w.output == target_output {
@@ -428,11 +493,11 @@ impl NiriWatcher {
                                         if win.is_focused {
                                             focused_id = Some(win.id);
                                         }
-                                        windows.insert(win.id, (win.title, win.app_id, win.pid));
+                                        windows.insert(win.id, win);
                                     }
                                     let current = focused_id
                                         .and_then(|id| windows.get(&id))
-                                        .and_then(|(t, a, p)| build_active_window(t.as_deref(), a.as_deref(), *p));
+                                        .and_then(|w| build_active_window(w.title.as_deref(), w.app_id.as_deref(), w.pid));
                                     if current != last_window {
                                         last_window = current.clone();
                                         if sender.send(NiriEvent::Window(current)).is_err() {
@@ -440,19 +505,24 @@ impl NiriWatcher {
                                         }
                                         let _ = wake_writer.write_all(&[1]);
                                     }
-                                    refresh_workspaces_from_niri(&mut workspaces);
-                                    if !sync_workspace_info(&mut last_workspace, &workspaces, &sender, &mut wake_writer) {
+                                    if !sync_windows_list(&mut last_windows, &windows, &sender, &mut wake_writer) {
                                         break;
                                     }
                                 }
                                 NiriStreamEvent::WindowOpenedOrChanged { window } => {
                                     if window.is_focused {
+                                        if let Some(prev_id) = focused_id
+                                            && prev_id != window.id
+                                            && let Some(prev) = windows.get_mut(&prev_id)
+                                        {
+                                            prev.is_focused = false;
+                                        }
                                         focused_id = Some(window.id);
                                     }
-                                    windows.insert(window.id, (window.title, window.app_id, window.pid));
+                                    windows.insert(window.id, window);
                                     let current = focused_id
                                         .and_then(|id| windows.get(&id))
-                                        .and_then(|(t, a, p)| build_active_window(t.as_deref(), a.as_deref(), *p));
+                                        .and_then(|w| build_active_window(w.title.as_deref(), w.app_id.as_deref(), w.pid));
                                     if current != last_window {
                                         last_window = current.clone();
                                         if sender.send(NiriEvent::Window(current)).is_err() {
@@ -460,8 +530,7 @@ impl NiriWatcher {
                                         }
                                         let _ = wake_writer.write_all(&[1]);
                                     }
-                                    refresh_workspaces_from_niri(&mut workspaces);
-                                    if !sync_workspace_info(&mut last_workspace, &workspaces, &sender, &mut wake_writer) {
+                                    if !sync_windows_list(&mut last_windows, &windows, &sender, &mut wake_writer) {
                                         break;
                                     }
                                 }
@@ -483,22 +552,37 @@ impl NiriWatcher {
                                             let _ = wake_writer.write_all(&[1]);
                                         }
                                     }
-                                    refresh_workspaces_from_niri(&mut workspaces);
+                                    if !sync_windows_list(&mut last_windows, &windows, &sender, &mut wake_writer) {
+                                        break;
+                                    }
                                     if !sync_workspace_info(&mut last_workspace, &workspaces, &sender, &mut wake_writer) {
                                         break;
                                     }
                                 }
                                 NiriStreamEvent::WindowFocusChanged { id } => {
+                                    if let Some(prev_id) = focused_id
+                                        && let Some(prev) = windows.get_mut(&prev_id)
+                                    {
+                                        prev.is_focused = false;
+                                    }
                                     focused_id = id;
+                                    if let Some(new_id) = focused_id
+                                        && let Some(next) = windows.get_mut(&new_id)
+                                    {
+                                        next.is_focused = true;
+                                    }
                                     let current = focused_id
                                         .and_then(|id| windows.get(&id))
-                                        .and_then(|(t, a, p)| build_active_window(t.as_deref(), a.as_deref(), *p));
+                                        .and_then(|w| build_active_window(w.title.as_deref(), w.app_id.as_deref(), w.pid));
                                     if current != last_window {
                                         last_window = current.clone();
                                         if sender.send(NiriEvent::Window(current)).is_err() {
                                             break;
                                         }
                                         let _ = wake_writer.write_all(&[1]);
+                                    }
+                                    if !sync_windows_list(&mut last_windows, &windows, &sender, &mut wake_writer) {
+                                        break;
                                     }
                                 }
                                 NiriStreamEvent::KeyboardLayoutsChanged { keyboard_layouts } => {

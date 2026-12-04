@@ -12,16 +12,18 @@ physical_escape = true
 
 # Touch Bar & MechPad mechanical keyboard haptics
 haptic_feedback = true
-haptic_touch_up = true
+haptic_touch_up = false
 haptic_release_gap_ms = 140
 haptic_mute_with_audio = true
+haptic_quiet_hours = true
+haptic_quiet_start = "23:00"
+haptic_quiet_end = "10:00"
 haptic_keyboard = true
 # Available switch profiles:
 #   "cherry-mx-blue", "cherry-mx-brown", "cherry-mx-red",
 #   "holy-panda", "topre-45g", "ibm-model-m", "gateron-oil-king"
-haptic_keyboard_profile = "cherry-mx-blue"
-haptic_keyboard_intensity = 0.85
-haptic_keyboard_key_up = true
+haptic_keyboard_profile = "topre-45g"
+haptic_keyboard_intensity = 0.15
 haptic_keyboard_acoustics = true
 
 # Key glyph color & fonts
@@ -34,8 +36,8 @@ status_font_size = 36.0
 two_finger_window_ms = 100
 idle_gesture_window_ms = 2000
 two_finger_brightness = true
-volume_swipe_step_px = 10
-brightness_swipe_step_px = 10
+volume_swipe_step_px = 50
+brightness_swipe_step_px = 50
 mode_swipe_px = 1000
 
 # Keyboard backlight synchronization
@@ -48,7 +50,7 @@ activity_timeout_ms = 30000
 show_track_changes = true
 predictive_typing = true
 clipboard_history = true
-clipboard_timeout_sec = 30
+clipboard_timeout_sec = 10
 word_lookup = true
 word_lookup_delay_ms = 3000
 word_lookup_timeout_sec = 60

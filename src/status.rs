@@ -134,7 +134,7 @@ impl BatteryStatus {
 struct BatteryPaths {
     capacity: PathBuf,
     status: PathBuf,
-    ac_online: Option<PathBuf>,
+    ac_online: Vec<PathBuf>,
     power_now: Option<PathBuf>,
     voltage_now: Option<PathBuf>,
     current_now: Option<PathBuf>,
@@ -175,7 +175,7 @@ fn find_smc_system_power() -> Option<PathBuf> {
 
 fn find_battery_paths() -> Option<BatteryPaths> {
     let dir = Path::new("/sys/class/power_supply");
-    let mut ac_online = None;
+    let mut ac_online = Vec::new();
     let mut bat_dir = None;
 
     if let Ok(entries) = fs::read_dir(dir) {
@@ -183,10 +183,10 @@ fn find_battery_paths() -> Option<BatteryPaths> {
             let path = entry.path();
             let supply_type = fs::read_to_string(path.join("type")).unwrap_or_default();
             let supply_type = supply_type.trim();
-            if (supply_type == "Mains" || supply_type == "USB" || supply_type == "AC") && ac_online.is_none() {
+            if supply_type == "Mains" || supply_type == "USB" || supply_type == "AC" {
                 let online = path.join("online");
                 if online.is_file() {
-                    ac_online = Some(online);
+                    ac_online.push(online);
                 }
             } else if supply_type == "Battery" && bat_dir.is_none() {
                 bat_dir = Some(path);
@@ -218,19 +218,18 @@ pub fn read_battery() -> Option<BatteryStatus> {
     let paths = BATTERY_PATHS.get_or_init(find_battery_paths).as_ref()?;
     let capacity = fs::read_to_string(&paths.capacity)
         .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .unwrap_or(0)
+        .and_then(|s| s.trim().parse::<u32>().ok())?
         .min(100);
     let status = fs::read_to_string(&paths.status).unwrap_or_default();
-    let ac_online_adapter = paths.ac_online.as_ref().is_some_and(|p| {
+    let ac_online_adapter = paths.ac_online.iter().any(|p| {
         fs::read_to_string(p).ok().is_some_and(|s| s.trim() == "1")
     });
 
     let power_mw = if let Some(smc_p) = &paths.smc_system_power {
         fs::read_to_string(smc_p)
             .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|uw| (uw / 1000) as u32)
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .map(|uw| (uw.unsigned_abs() / 1000) as u32)
     } else {
         None
     }
@@ -238,14 +237,20 @@ pub fn read_battery() -> Option<BatteryStatus> {
         if let Some(p) = &paths.power_now {
             fs::read_to_string(p)
                 .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map(|uw| (uw / 1000) as u32)
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(|uw| (uw.unsigned_abs() / 1000) as u32)
         } else if let (Some(v_path), Some(c_path)) = (&paths.voltage_now, &paths.current_now) {
-            let v = fs::read_to_string(v_path).ok().and_then(|s| s.trim().parse::<u64>().ok());
-            let c = fs::read_to_string(c_path).ok().and_then(|s| s.trim().parse::<u64>().ok());
+            let v = fs::read_to_string(v_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(i64::unsigned_abs);
+            let c = fs::read_to_string(c_path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .map(i64::unsigned_abs);
             match (v, c) {
                 (Some(v), Some(c)) if v > 0 && c > 0 => {
-                    let mw = (v * c / 1_000_000_000) as u32;
+                    let mw = (u128::from(v) * u128::from(c) / 1_000_000_000) as u32;
                     Some(mw)
                 }
                 _ => None,
@@ -291,20 +296,21 @@ pub fn is_ac_online() -> bool {
 
 pub fn read_ram_percent() -> Option<u32> {
     let content = fs::read_to_string("/proc/meminfo").ok()?;
-    let mut total_kb = 0.0f32;
-    let mut avail_kb = 0.0f32;
+    let mut total_kb = 0u64;
+    let mut avail_kb = 0u64;
     for line in content.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             total_kb = rest.split_whitespace().next()?.parse().ok()?;
         } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
             avail_kb = rest.split_whitespace().next()?.parse().ok()?;
         }
-        if total_kb > 0.0 && avail_kb > 0.0 {
+        if total_kb > 0 && avail_kb > 0 {
             break;
         }
     }
-    if total_kb > 0.0 {
-        let percent = ((total_kb - avail_kb) / total_kb * 100.0f32).round() as u32;
+    if total_kb > 0 {
+        let used = total_kb.saturating_sub(avail_kb);
+        let percent = ((used * 100 + total_kb / 2) / total_kb).min(100) as u32;
         Some(percent)
     } else {
         None
@@ -342,13 +348,113 @@ pub struct ClockWidgetData {
     pub date: String,
 }
 
+static IS_RUSSIAN_LOCALE: OnceLock<bool> = OnceLock::new();
+
+pub fn is_russian_locale_env(
+    lc_all: Option<&str>,
+    lc_messages: Option<&str>,
+    lang: Option<&str>,
+) -> bool {
+    let chosen = [lc_all, lc_messages, lang]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty());
+    let Some(locale) = chosen else {
+        return false;
+    };
+    let lower = locale.to_ascii_lowercase();
+    lower == "ru" || lower.starts_with("ru_") || lower.starts_with("ru-") || lower.starts_with("ru.")
+}
+
+pub fn is_russian_locale() -> bool {
+    *IS_RUSSIAN_LOCALE.get_or_init(|| {
+        let lc_all = std::env::var("LC_ALL").ok();
+        let lc_messages = std::env::var("LC_MESSAGES").ok();
+        let lang = std::env::var("LANG").ok();
+        is_russian_locale_env(lc_all.as_deref(), lc_messages.as_deref(), lang.as_deref())
+    })
+}
+
 impl Default for ClockWidgetData {
     fn default() -> Self {
-        Self {
-            time: "08:36".to_string(),
-            weekday: "Четверг".to_string(),
-            date: "29 октября".to_string(),
+        if is_russian_locale() {
+            Self {
+                time: "08:36".to_string(),
+                weekday: "Четверг".to_string(),
+                date: "29 октября".to_string(),
+            }
+        } else {
+            Self {
+                time: "08:36".to_string(),
+                weekday: "Thursday".to_string(),
+                date: "October 29".to_string(),
+            }
         }
+    }
+}
+
+pub fn format_clock_data(
+    tm_hour: i32,
+    tm_min: i32,
+    tm_wday: i32,
+    tm_mday: i32,
+    tm_mon: i32,
+    russian: bool,
+) -> ClockWidgetData {
+    let weekdays_ru = [
+        "Воскресенье",
+        "Понедельник",
+        "Вторник",
+        "Среда",
+        "Четверг",
+        "Пятница",
+        "Суббота",
+    ];
+    let months_ru = [
+        "января", "февраля", "марта", "апреля", "мая", "июня",
+        "июля", "августа", "сентября", "октября", "ноября", "декабря",
+    ];
+    let weekdays_en = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    let months_en = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ];
+
+    let weekdays = if russian { &weekdays_ru } else { &weekdays_en };
+    let months = if russian { &months_ru } else { &months_en };
+
+    let weekday = if (0..7).contains(&tm_wday) {
+        weekdays[tm_wday as usize].to_string()
+    } else {
+        String::new()
+    };
+    let month = if (0..12).contains(&tm_mon) {
+        months[tm_mon as usize]
+    } else {
+        ""
+    };
+    let time = format!("{:02}:{:02}", tm_hour, tm_min);
+    let date = if russian {
+        format!("{tm_mday} {month}")
+    } else if month.is_empty() {
+        tm_mday.to_string()
+    } else {
+        format!("{month} {tm_mday}")
+    };
+
+    ClockWidgetData {
+        time,
+        weekday,
+        date,
     }
 }
 
@@ -358,38 +464,14 @@ pub fn read_clock_data() -> ClockWidgetData {
         libc::time(&mut now);
         let mut tm: libc::tm = std::mem::zeroed();
         libc::localtime_r(&now, &mut tm);
-
-        let weekdays = [
-            "Воскресенье",
-            "Понедельник",
-            "Вторник",
-            "Среда",
-            "Четверг",
-            "Пятница",
-            "Суббота",
-        ];
-        let months = [
-            "января", "февраля", "марта", "апреля", "мая", "июня",
-            "июля", "августа", "сентября", "октября", "ноября", "декабря",
-        ];
-        let weekday = if (0..7).contains(&tm.tm_wday) {
-            weekdays[tm.tm_wday as usize].to_string()
-        } else {
-            String::new()
-        };
-        let month = if (0..12).contains(&tm.tm_mon) {
-            months[tm.tm_mon as usize]
-        } else {
-            ""
-        };
-        let time = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
-        let date = format!("{} {}", tm.tm_mday, month);
-
-        ClockWidgetData {
-            time,
-            weekday,
-            date,
-        }
+        format_clock_data(
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_wday,
+            tm.tm_mday,
+            tm.tm_mon,
+            is_russian_locale(),
+        )
     }
 }
 
@@ -417,6 +499,26 @@ mod tests {
         assert!(clock.time.contains(':'));
         assert!(!clock.weekday.is_empty());
         assert!(!clock.date.is_empty());
+    }
+
+    #[test]
+    fn test_locale_detection_and_clock_formatting() {
+        assert!(is_russian_locale_env(None, None, Some("ru_RU.UTF-8")));
+        assert!(is_russian_locale_env(Some("ru"), None, Some("en_US.UTF-8")));
+        assert!(!is_russian_locale_env(Some("en_US.UTF-8"), None, Some("ru_RU.UTF-8")));
+        assert!(!is_russian_locale_env(None, Some("de_DE.UTF-8"), Some("ru_RU.UTF-8")));
+        assert!(!is_russian_locale_env(None, None, Some("C.UTF-8")));
+        assert!(!is_russian_locale_env(None, None, None));
+
+        let ru = format_clock_data(8, 36, 4, 29, 9, true);
+        assert_eq!(ru.time, "08:36");
+        assert_eq!(ru.weekday, "Четверг");
+        assert_eq!(ru.date, "29 октября");
+
+        let en = format_clock_data(8, 36, 4, 29, 9, false);
+        assert_eq!(en.time, "08:36");
+        assert_eq!(en.weekday, "Thursday");
+        assert_eq!(en.date, "October 29");
     }
 
     #[test]

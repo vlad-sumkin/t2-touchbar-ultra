@@ -180,11 +180,15 @@ pub fn serialize_specs(specs: &[KeySpec]) -> Result<String> {
         "# Personal keys for the third Touch Bar row\n\
          # Edit directly or via T2 Touchbar Ultra Settings.\n\n",
     );
-    let mut table_entries = Vec::new();
     for spec in specs {
         let label = spec.label.trim();
         if label.is_empty() || label.chars().count() > 32 {
             bail!("key label {:?} must be 1 to 32 characters", spec.label);
+        }
+        out.push_str("[[key]]\n");
+        out.push_str(&format!("label = {}\n", toml::Value::String(label.to_owned())));
+        if let Some(ic) = spec.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!("icon = {}\n", toml::Value::String(ic.to_owned())));
         }
         match &spec.action {
             KeySpecAction::Run(cmd) => {
@@ -192,37 +196,14 @@ pub fn serialize_specs(specs: &[KeySpec]) -> Result<String> {
                 if cmd.is_empty() {
                     bail!("command for {:?} cannot be empty", label);
                 }
-                if let Some(icon) = spec.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    table_entries.push((label.to_owned(), Some(icon.to_owned()), None, Some(cmd.to_owned())));
-                } else {
-                    let k = toml::Value::String(label.to_owned()).to_string();
-                    let v = toml::Value::String(cmd.to_owned()).to_string();
-                    out.push_str(&format!("{k} = {v}\n"));
-                }
+                out.push_str(&format!("run = {}\n", toml::Value::String(cmd.to_owned())));
             }
             KeySpecAction::Send(combo) => {
                 validate_combination(combo)?;
-                let icon = spec.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-                table_entries.push((label.to_owned(), icon, Some(combo.trim().to_owned()), None));
+                out.push_str(&format!("send = {}\n", toml::Value::String(combo.trim().to_owned())));
             }
         }
-    }
-    if !table_entries.is_empty() {
         out.push('\n');
-        for (label, icon, send, run) in table_entries {
-            out.push_str("[[key]]\n");
-            out.push_str(&format!("label = {}\n", toml::Value::String(label)));
-            if let Some(ic) = icon {
-                out.push_str(&format!("icon = {}\n", toml::Value::String(ic)));
-            }
-            if let Some(s) = send {
-                out.push_str(&format!("send = {}\n", toml::Value::String(s)));
-            }
-            if let Some(r) = run {
-                out.push_str(&format!("run = {}\n", toml::Value::String(r)));
-            }
-            out.push('\n');
-        }
     }
     Ok(out)
 }

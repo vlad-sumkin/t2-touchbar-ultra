@@ -7,20 +7,24 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, RecvTimeoutError, Sender},
+        mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::mechpad::{
-    KeyKind, SwitchProfile, WaveformReport, encode_report_53, should_click_evdev,
+    KeyKind, PrebakedClick, PrebakedSwitchBank, SwitchProfile, WaveformReport,
+    should_click_evdev, synthesize_click_reports,
 };
 
 const PLAY: &str = "/sys/module/t2_trackpad_actuator/parameters/play";
 const ACTUATOR_DRIVER: &str = "t2_trackpad_actuator";
 const MIN_INTERVAL: Duration = Duration::from_millis(40);
+const SWIPE_TICK_INTERVAL: Duration = Duration::from_millis(125);
 const STALE_DROP: Duration = Duration::from_millis(60);
+const KEYBOARD_STALE_DROP: Duration = Duration::from_millis(25);
+const KEYBOARD_QUEUE_CAPACITY: usize = 16;
 const HIDRAW_SLOW_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 const HIDRAW_FAST_PROBE_INTERVAL: Duration = Duration::from_millis(350);
 const RESUME_RETRY_WINDOW: Duration = Duration::from_secs(30);
@@ -38,7 +42,6 @@ pub struct KeyboardHapticConfig {
     pub enabled: bool,
     pub profile: SwitchProfile,
     pub intensity: f32,
-    pub key_up: bool,
     pub acoustics: bool,
     pub mute_with_audio: bool,
 }
@@ -49,7 +52,6 @@ impl KeyboardHapticConfig {
             enabled: false,
             profile: SwitchProfile::CherryMxBlue,
             intensity: 0.85,
-            key_up: true,
             acoustics: true,
             mute_with_audio: true,
         }
@@ -68,9 +70,7 @@ enum HapticJob {
         due: Instant,
     },
     Keyboard {
-        primary: WaveformReport,
-        secondary: Option<(WaveformReport, u64)>,
-        fallback_firm: bool,
+        click: PrebakedClick,
         due: Instant,
     },
     Suspend,
@@ -78,17 +78,19 @@ enum HapticJob {
 }
 
 /// Plays Touch Bar preset clicks and mechanical keyboard switch waveforms
-/// on a dedicated worker thread with automatic sleep/resume reconnection
-/// and system mute gating.
+/// on a dedicated worker thread with automatic sleep/resume reconnection,
+/// system mute gating, and scheduled quiet hours.
 pub struct Haptic {
-    worker: Option<Sender<HapticJob>>,
+    worker: Option<SyncSender<HapticJob>>,
     touch_enabled: bool,
     touch_up_enabled: bool,
     release_gap: Duration,
     last: Option<Instant>,
     last_press: Option<Instant>,
     keyboard: KeyboardHapticConfig,
+    prebaked: Option<PrebakedSwitchBank>,
     system_muted: Arc<AtomicBool>,
+    quiet_mode: Arc<AtomicBool>,
     rng_state: u64,
 }
 
@@ -109,8 +111,10 @@ impl Haptic {
         release_gap_ms: u64,
         keyboard: KeyboardHapticConfig,
     ) -> Self {
-        let want_actuator = touch_enabled || (keyboard.enabled && keyboard.intensity > 0.001);
+        let kbd_active = keyboard.enabled && keyboard.intensity > 0.001;
+        let want_actuator = touch_enabled || kbd_active;
         let system_muted = Arc::new(AtomicBool::new(false));
+        let quiet_mode = Arc::new(AtomicBool::new(false));
         let play_file = want_actuator.then(open_play_actuator).flatten();
         let hidraw_file = want_actuator.then(open_hidraw_actuator).flatten();
 
@@ -124,11 +128,14 @@ impl Haptic {
                 keyboard.enabled,
                 keyboard.mute_with_audio,
                 Arc::clone(&system_muted),
+                Arc::clone(&quiet_mode),
             )
             .ok()
         } else {
             None
         };
+        let prebaked = kbd_active
+            .then(|| PrebakedSwitchBank::new(keyboard.profile, keyboard.intensity, keyboard.acoustics));
         let seed = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
@@ -142,7 +149,9 @@ impl Haptic {
             last: None,
             last_press: None,
             keyboard,
+            prebaked,
             system_muted,
+            quiet_mode,
             rng_state: seed ^ 0x517c_c1b7_2722_0a95,
         }
     }
@@ -152,57 +161,49 @@ impl Haptic {
         self.system_muted.store(muted, Ordering::Relaxed);
     }
 
+    /// Updates whether scheduled Quiet Mode is currently active.
+    pub fn set_quiet_mode(&self, quiet: bool) {
+        self.quiet_mode.store(quiet, Ordering::Relaxed);
+    }
+
     pub fn is_silenced_by_mute(&self) -> bool {
         self.keyboard.mute_with_audio && self.system_muted.load(Ordering::Relaxed)
+    }
+
+    pub fn is_quiet_mode(&self) -> bool {
+        self.quiet_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn is_silenced(&self) -> bool {
+        self.is_silenced_by_mute() || self.is_quiet_mode()
     }
 
     /// Releases hardware handles cleanly before system suspend.
     pub fn on_suspend(&self) {
         if let Some(worker) = self.worker.as_ref() {
-            let _ = worker.send(HapticJob::Suspend);
+            let _ = worker.try_send(HapticJob::Suspend);
         }
     }
 
     /// Re-acquires the actuator hidraw device and sysfs preset node after wake.
     pub fn on_resume(&self) {
         if let Some(worker) = self.worker.as_ref() {
-            let _ = worker.send(HapticJob::Resume);
+            let _ = worker.try_send(HapticJob::Resume);
         }
     }
 
     /// Auditions a switch profile immediately (used by the settings UI test button).
-    pub fn preview_switch(&mut self, profile: SwitchProfile, intensity: f32, key_up: bool, acoustics: bool) {
+    pub fn preview_switch(&mut self, profile: SwitchProfile, intensity: f32, acoustics: bool) {
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
-        let mut rng = self.rng_state;
-        let down = profile.synthesize(KeyKind::Alpha, true, acoustics, &mut rng);
-        self.rng_state = rng;
-        if let Some(primary) = encode_report_53(&down.primary, intensity) {
-            let secondary = down.secondary.and_then(|(b, d)| {
-                encode_report_53(&b, intensity).map(|r| (r, d))
-            });
-            let _ = worker.send(HapticJob::Keyboard {
-                primary,
-                secondary,
-                fallback_firm: (down.primary.level * intensity) >= 0.72,
+        if let Some(click) =
+            synthesize_click_reports(profile, KeyKind::Alpha, intensity, acoustics, &mut self.rng_state)
+        {
+            let _ = worker.try_send(HapticJob::Keyboard {
+                click,
                 due: Instant::now(),
             });
-        }
-        if key_up {
-            let up = profile.synthesize(KeyKind::Alpha, false, acoustics, &mut self.rng_state);
-            if let Some(primary) = encode_report_53(&up.primary, intensity) {
-                let sender = worker.clone();
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(85));
-                    let _ = sender.send(HapticJob::Keyboard {
-                        primary,
-                        secondary: None,
-                        fallback_firm: false,
-                        due: Instant::now(),
-                    });
-                });
-            }
         }
     }
 
@@ -237,6 +238,14 @@ impl Haptic {
         self.play_preset(PresetKind::Light, Instant::now());
     }
 
+    /// Calmer rate-limited tick for 2/3-finger brightness and volume swipes.
+    pub fn swipe_tick(&mut self) {
+        if self.last.is_some_and(|last| last.elapsed() < SWIPE_TICK_INTERVAL) {
+            return;
+        }
+        self.play_preset(PresetKind::Light, Instant::now());
+    }
+
     /// A Touch Bar key going down: the light click.
     pub fn key_press(&mut self) {
         self.last_press = Some(Instant::now());
@@ -257,57 +266,36 @@ impl Haptic {
         self.play_preset(PresetKind::Firm, due);
     }
 
-    /// Synthesizes and queues a mechanical-switch haptic pulse for a physical keyboard event.
-    pub fn keyboard_key(&mut self, key_code: u32, pressed: bool) {
-        if !self.keyboard.enabled || self.keyboard.intensity <= 0.001 {
-            return;
-        }
-        if self.is_silenced_by_mute() {
+    /// Queues a pre-baked mechanical-switch haptic pulse for a physical key press.
+    pub fn keyboard_key(&mut self, key_code: u32) {
+        if !self.keyboard.enabled || self.keyboard.intensity <= 0.001 || self.is_silenced() {
             return;
         }
         if !should_click_evdev(key_code) {
             return;
         }
-        if !pressed && !self.keyboard.key_up {
-            return;
-        }
-        let Some(worker) = self.worker.as_ref() else {
+        let (Some(bank), Some(worker)) = (self.prebaked.as_ref(), self.worker.as_ref()) else {
             return;
         };
-
         let kind = KeyKind::from_evdev(key_code);
-        let synth = self.keyboard.profile.synthesize(
-            kind,
-            pressed,
-            self.keyboard.acoustics,
-            &mut self.rng_state,
-        );
-        let Some(primary) = encode_report_53(&synth.primary, self.keyboard.intensity) else {
+        let Some(click) = bank.pick(kind, &mut self.rng_state) else {
             return;
         };
-        let secondary = synth.secondary.and_then(|(burst, delay_us)| {
-            encode_report_53(&burst, self.keyboard.intensity).map(|rep| (rep, delay_us))
-        });
-        let fallback_firm =
-            pressed && (synth.primary.level * self.keyboard.intensity) >= 0.72;
-
-        let _ = worker.send(HapticJob::Keyboard {
-            primary,
-            secondary,
-            fallback_firm,
+        let _ = worker.try_send(HapticJob::Keyboard {
+            click,
             due: Instant::now(),
         });
     }
 
     fn play_preset(&mut self, preset: PresetKind, due: Instant) {
         self.last = Some(due);
-        if !self.touch_enabled || self.is_silenced_by_mute() {
+        if !self.touch_enabled || self.is_silenced() {
             return;
         }
         let Some(worker) = self.worker.as_ref() else {
             return;
         };
-        let _ = worker.send(HapticJob::Preset { preset, due });
+        let _ = worker.try_send(HapticJob::Preset { preset, due });
     }
 }
 
@@ -406,12 +394,14 @@ fn spawn(
     probe_hidraw: bool,
     mute_with_audio: bool,
     system_muted: Arc<AtomicBool>,
-) -> std::io::Result<Sender<HapticJob>> {
-    let (sender, jobs) = mpsc::channel::<HapticJob>();
+    quiet_mode: Arc<AtomicBool>,
+) -> std::io::Result<SyncSender<HapticJob>> {
+    let (sender, jobs) = mpsc::sync_channel::<HapticJob>(KEYBOARD_QUEUE_CAPACITY);
     thread::Builder::new()
         .name("haptic".to_owned())
         .spawn(move || {
             let mut pending_stage2: Option<(Instant, WaveformReport)> = None;
+            let mut stashed_job: Option<HapticJob> = None;
             let mut last_hidraw_probe = Instant::now();
             let mut fast_retry_until: Option<Instant> =
                 if probe_hidraw && hidraw_file.is_none() {
@@ -420,14 +410,19 @@ fn spawn(
                     None
                 };
 
-            let is_muted = || mute_with_audio && system_muted.load(Ordering::Relaxed);
+            let is_silenced = || {
+                (mute_with_audio && system_muted.load(Ordering::Relaxed))
+                    || quiet_mode.load(Ordering::Relaxed)
+            };
 
             loop {
-                let job = if let Some((deadline, _)) = pending_stage2.as_ref() {
+                let job = if let Some(next_job) = stashed_job.take() {
+                    next_job
+                } else if let Some((deadline, _)) = pending_stage2.as_ref() {
                     let now = Instant::now();
                     if *deadline <= now {
                         let (_, report) = pending_stage2.take().expect("checked Some");
-                        if !is_muted() {
+                        if !is_silenced() {
                             let _ = send_hidraw_with_reopen(
                                 &mut hidraw_file,
                                 report.as_bytes(),
@@ -440,7 +435,7 @@ fn spawn(
                         Ok(job) => job,
                         Err(RecvTimeoutError::Timeout) => {
                             if let Some((_, report)) = pending_stage2.take()
-                                && !is_muted()
+                                && !is_silenced()
                             {
                                 let _ = send_hidraw_with_reopen(
                                     &mut hidraw_file,
@@ -499,7 +494,7 @@ fn spawn(
                         } else if now.saturating_duration_since(due) > STALE_DROP {
                             continue;
                         }
-                        if is_muted() {
+                        if is_silenced() {
                             continue;
                         }
                         if !send_play_with_reopen(&mut play_file, preset) {
@@ -515,17 +510,32 @@ fn spawn(
                         }
                     }
                     HapticJob::Keyboard {
-                        primary,
-                        secondary,
-                        fallback_firm,
-                        due,
+                        mut click,
+                        mut due,
                     } => {
+                        // Coalesce any backlogged keyboard presses so rapid typing never
+                        // replays stale delayed clicks from the queue.
+                        while let Ok(next) = jobs.try_recv() {
+                            match next {
+                                HapticJob::Keyboard {
+                                    click: newer_click,
+                                    due: newer_due,
+                                } => {
+                                    click = newer_click;
+                                    due = newer_due;
+                                }
+                                other => {
+                                    stashed_job = Some(other);
+                                    break;
+                                }
+                            }
+                        }
                         let now = Instant::now();
-                        if now.saturating_duration_since(due) > STALE_DROP {
+                        if now.saturating_duration_since(due) > KEYBOARD_STALE_DROP {
                             continue;
                         }
                         pending_stage2 = None;
-                        if is_muted() {
+                        if is_silenced() {
                             continue;
                         }
 
@@ -547,18 +557,18 @@ fn spawn(
                         if hidraw_file.is_some()
                             && send_hidraw_with_reopen(
                                 &mut hidraw_file,
-                                primary.as_bytes(),
+                                click.primary.as_bytes(),
                                 &mut fast_retry_until,
                             )
                         {
-                            if let Some((sec_report, delay_us)) = secondary {
+                            if let Some((sec_report, delay_us)) = click.secondary {
                                 pending_stage2 = Some((
                                     Instant::now() + Duration::from_micros(delay_us),
                                     sec_report,
                                 ));
                             }
                         } else {
-                            let preset = if fallback_firm {
+                            let preset = if click.fallback_firm {
                                 PresetKind::Firm
                             } else {
                                 PresetKind::Light
@@ -604,12 +614,12 @@ mod tests {
             140,
             KeyboardHapticConfig::disabled(),
         );
-        haptic.keyboard_key(input_linux::Key::A as u32, true);
-        haptic.keyboard_key(input_linux::Key::Space as u32, false);
+        haptic.keyboard_key(input_linux::Key::A as u32);
+        haptic.keyboard_key(input_linux::Key::Space as u32);
     }
 
     #[test]
-    fn haptic_mute_gating_flag_works() {
+    fn haptic_mute_and_quiet_gating_work() {
         let haptic = Haptic::open_with_keyboard(
             false,
             false,
@@ -617,9 +627,19 @@ mod tests {
             KeyboardHapticConfig::disabled(),
         );
         assert!(!haptic.is_silenced_by_mute());
+        assert!(!haptic.is_quiet_mode());
+        assert!(!haptic.is_silenced());
+
         haptic.set_system_muted(true);
         assert!(haptic.is_silenced_by_mute());
+        assert!(haptic.is_silenced());
         haptic.set_system_muted(false);
-        assert!(!haptic.is_silenced_by_mute());
+        assert!(!haptic.is_silenced());
+
+        haptic.set_quiet_mode(true);
+        assert!(haptic.is_quiet_mode());
+        assert!(haptic.is_silenced());
+        haptic.set_quiet_mode(false);
+        assert!(!haptic.is_silenced());
     }
 }

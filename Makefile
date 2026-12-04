@@ -36,7 +36,7 @@ check-build:
 install: check-build
 	$(INSTALL) -d -m 0755 $(BIN_DIR) $(USER_UNIT_DIR) $(SYSTEM_UNIT_DIR) $(UDEV_DIR) \
 		$(SYSUSERS_DIR) $(TMPFILES_DIR) $(APPS_DIR) $(ICONS_APP_DIR) \
-		$(SHARE_DIR)/icons $(SHARE_DIR)/dict $(CONFIG_DIR) $(LICENSE_DIR)
+		$(SHARE_DIR)/icons $(CONFIG_DIR) $(LICENSE_DIR)
 	$(INSTALL) -m 0755 $(TARGET_DIR)/$(BIN) $(BIN_DIR)/$(BIN)
 	$(INSTALL) -m 0755 $(TARGET_DIR)/$(UI_BIN) $(BIN_DIR)/$(UI_BIN)
 	$(INSTALL) -m 0755 integration/greetd/$(GREETER) $(BIN_DIR)/$(GREETER)
@@ -48,7 +48,6 @@ install: check-build
 	$(INSTALL) -m 0644 integration/desktop/org.t2touchbarultra.gtk.desktop $(APPS_DIR)/org.t2touchbarultra.gtk.desktop
 	$(INSTALL) -m 0644 assets/icons/hicolor/scalable/apps/org.t2touchbarultra.gtk.svg $(ICONS_APP_DIR)/org.t2touchbarultra.gtk.svg
 	$(INSTALL) -m 0644 icons/*.svg $(SHARE_DIR)/icons/
-	$(INSTALL) -m 0644 dict/* $(SHARE_DIR)/dict/
 	$(INSTALL) -m 0644 LICENSE $(LICENSE_DIR)/LICENSE
 	$(INSTALL) -m 0644 THIRD-PARTY-NOTICES.md $(LICENSE_DIR)/THIRD-PARTY-NOTICES.md
 	@test -e $(CONFIG_DIR)/touchbar.toml || $(INSTALL) -m 0644 config/touchbar.toml $(CONFIG_DIR)/touchbar.toml

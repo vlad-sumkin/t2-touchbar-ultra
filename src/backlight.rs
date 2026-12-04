@@ -33,13 +33,18 @@ impl Backlight {
         })
     }
 
+    pub fn invalidate(&mut self) {
+        self.current = None;
+    }
+
     pub fn set(&mut self, value: u32) -> Result<()> {
         let value = value.min(self.maximum);
         if self.current == Some(value) {
             return Ok(());
         }
         self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(format!("{value}\n").as_bytes())?;
+        let buf = format!("{value}\n");
+        self.file.write_all(buf.as_bytes())?;
         self.file.flush()?;
         self.current = Some(value);
         Ok(())

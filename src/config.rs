@@ -27,10 +27,12 @@ pub struct Config {
     pub haptic_touch_up: bool,
     pub haptic_release_gap_ms: u64,
     pub haptic_mute_with_audio: bool,
+    pub haptic_quiet_hours: bool,
+    pub haptic_quiet_start: String,
+    pub haptic_quiet_end: String,
     pub haptic_keyboard: bool,
     pub haptic_keyboard_profile: String,
     pub haptic_keyboard_intensity: f32,
-    pub haptic_keyboard_key_up: bool,
     pub haptic_keyboard_acoustics: bool,
     pub key_color: String,
     pub two_finger_window_ms: u64,
@@ -68,20 +70,22 @@ impl Default for Config {
             fn_long_press_ms: 600,
             active_brightness: 128,
             haptic_feedback: true,
-            haptic_touch_up: true,
+            haptic_touch_up: false,
             haptic_release_gap_ms: 140,
             haptic_mute_with_audio: true,
+            haptic_quiet_hours: true,
+            haptic_quiet_start: "23:00".into(),
+            haptic_quiet_end: "10:00".into(),
             haptic_keyboard: true,
-            haptic_keyboard_profile: "cherry-mx-blue".into(),
-            haptic_keyboard_intensity: 0.85,
-            haptic_keyboard_key_up: true,
+            haptic_keyboard_profile: "topre-45g".into(),
+            haptic_keyboard_intensity: 0.15,
             haptic_keyboard_acoustics: true,
             key_color: "#dce6ff".into(),
             two_finger_window_ms: 100,
             idle_gesture_window_ms: 2000,
             two_finger_brightness: true,
-            volume_swipe_step_px: 10,
-            brightness_swipe_step_px: 10,
+            volume_swipe_step_px: 50,
+            brightness_swipe_step_px: 50,
             mode_swipe_px: 1000,
             follow_keyboard_backlight: true,
             minimum_brightness: 64,
@@ -91,7 +95,7 @@ impl Default for Config {
             show_track_changes: true,
             predictive_typing: true,
             clipboard_history: true,
-            clipboard_timeout_sec: 30,
+            clipboard_timeout_sec: 10,
             word_lookup: true,
             word_lookup_delay_ms: 3000,
             word_lookup_timeout_sec: 60,
@@ -151,6 +155,20 @@ impl Config {
             )
         })?;
         self.haptic_keyboard_profile = parsed_profile.id().to_owned();
+        let quiet_start = parse_hhmm(&self.haptic_quiet_start).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid haptic_quiet_start {:?}; expected HH:MM (00:00..23:59)",
+                self.haptic_quiet_start
+            )
+        })?;
+        let quiet_end = parse_hhmm(&self.haptic_quiet_end).ok_or_else(|| {
+            anyhow::anyhow!(
+                "invalid haptic_quiet_end {:?}; expected HH:MM (00:00..23:59)",
+                self.haptic_quiet_end
+            )
+        })?;
+        self.haptic_quiet_start = format_hhmm(quiet_start);
+        self.haptic_quiet_end = format_hhmm(quiet_end);
         anyhow::ensure!(
             (30..=300).contains(&self.two_finger_window_ms),
             "two_finger_window_ms must be 30..300"
@@ -224,6 +242,9 @@ impl Config {
         out.push_str(&format!("haptic_touch_up = {}\n", self.haptic_touch_up));
         out.push_str(&format!("haptic_release_gap_ms = {}\n", self.haptic_release_gap_ms));
         out.push_str(&format!("haptic_mute_with_audio = {}\n", self.haptic_mute_with_audio));
+        out.push_str(&format!("haptic_quiet_hours = {}\n", self.haptic_quiet_hours));
+        out.push_str(&format!("haptic_quiet_start = {:?}\n", self.haptic_quiet_start));
+        out.push_str(&format!("haptic_quiet_end = {:?}\n", self.haptic_quiet_end));
         out.push_str(&format!("haptic_keyboard = {}\n", self.haptic_keyboard));
         out.push_str(&format!(
             "haptic_keyboard_profile = {:?}\n",
@@ -233,7 +254,6 @@ impl Config {
             "haptic_keyboard_intensity = {:.2}\n",
             self.haptic_keyboard_intensity
         ));
-        out.push_str(&format!("haptic_keyboard_key_up = {}\n", self.haptic_keyboard_key_up));
         out.push_str(&format!("haptic_keyboard_acoustics = {}\n\n", self.haptic_keyboard_acoustics));
 
         out.push_str("# Appearance & typography\n");
@@ -285,6 +305,74 @@ impl Config {
         let body = self.to_commented_toml();
         fs::write(&path, body).with_context(|| format!("write {}", path.display()))?;
         Ok(path)
+    }
+
+    pub fn is_quiet_at(&self, now_minutes: u16) -> bool {
+        if !self.haptic_quiet_hours {
+            return false;
+        }
+        let (Some(start), Some(end)) = (
+            parse_hhmm(&self.haptic_quiet_start),
+            parse_hhmm(&self.haptic_quiet_end),
+        ) else {
+            return false;
+        };
+        is_quiet_time_active(now_minutes, start, end)
+    }
+
+    pub fn is_quiet_now(&self) -> bool {
+        if !self.haptic_quiet_hours {
+            return false;
+        }
+        current_local_minutes().is_some_and(|now_min| self.is_quiet_at(now_min))
+    }
+}
+
+pub fn parse_hhmm(raw: &str) -> Option<u16> {
+    let (h_str, m_str) = raw.trim().split_once(':')?;
+    if h_str.is_empty()
+        || h_str.len() > 2
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u16 = h_str.parse().ok()?;
+    let minute: u16 = m_str.parse().ok()?;
+    (hour < 24 && minute < 60).then_some(hour * 60 + minute)
+}
+
+pub fn format_hhmm(minutes: u16) -> String {
+    let clamped = minutes % 1440;
+    format!("{:02}:{:02}", clamped / 60, clamped % 60)
+}
+
+pub fn is_quiet_time_active(now_minutes: u16, start_minutes: u16, end_minutes: u16) -> bool {
+    let now = now_minutes % 1440;
+    let start = start_minutes % 1440;
+    let end = end_minutes % 1440;
+    if start == end {
+        true
+    } else if start < end {
+        now >= start && now < end
+    } else {
+        now >= start || now < end
+    }
+}
+
+pub fn current_local_minutes() -> Option<u16> {
+    unsafe {
+        let mut t = 0 as libc::time_t;
+        libc::time(&mut t);
+        let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+        if libc::localtime_r(&t, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        let tm = tm.assume_init();
+        let h = u16::try_from(tm.tm_hour).ok()?.min(23);
+        let m = u16::try_from(tm.tm_min).ok()?.min(59);
+        Some(h * 60 + m)
     }
 }
 
@@ -346,15 +434,23 @@ mod tests {
         let mut cfg = Config::default();
         assert!(cfg.haptic_keyboard);
         assert!(cfg.haptic_mute_with_audio);
-        assert_eq!(cfg.haptic_keyboard_profile, "cherry-mx-blue");
-        assert!((cfg.haptic_keyboard_intensity - 0.85).abs() < 1e-6);
-        assert!(cfg.haptic_keyboard_key_up);
+        assert!(!cfg.haptic_touch_up);
+        assert!(cfg.haptic_quiet_hours);
+        assert_eq!(cfg.haptic_quiet_start, "23:00");
+        assert_eq!(cfg.haptic_quiet_end, "10:00");
+        assert_eq!(cfg.haptic_keyboard_profile, "topre-45g");
+        assert!((cfg.haptic_keyboard_intensity - 0.15).abs() < 1e-6);
         assert!(cfg.haptic_keyboard_acoustics);
+        assert_eq!(cfg.volume_swipe_step_px, 50);
+        assert_eq!(cfg.brightness_swipe_step_px, 50);
+        assert_eq!(cfg.clipboard_timeout_sec, 10);
         cfg.validate().expect("default config should validate");
 
         cfg.haptic_keyboard_profile = "Holy Panda".into();
-        cfg.validate().expect("display profile name should normalize");
+        cfg.haptic_quiet_start = "9:05".into();
+        cfg.validate().expect("display profile name and short hour should normalize");
         assert_eq!(cfg.haptic_keyboard_profile, "holy-panda");
+        assert_eq!(cfg.haptic_quiet_start, "09:05");
 
         cfg.haptic_keyboard_profile = "nonexistent-switch".into();
         assert!(cfg.validate().is_err());
@@ -362,6 +458,33 @@ mod tests {
         cfg.haptic_keyboard_profile = "topre-45g".into();
         cfg.haptic_keyboard_intensity = 1.5;
         assert!(cfg.validate().is_err());
+
+        cfg.haptic_keyboard_intensity = 0.5;
+        cfg.haptic_quiet_start = "25:00".into();
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn quiet_hours_handles_overnight_and_same_day_ranges() {
+        let mut cfg = Config::default();
+        cfg.haptic_quiet_hours = true;
+        cfg.haptic_quiet_start = "22:00".into();
+        cfg.haptic_quiet_end = "09:00".into();
+        assert!(!cfg.is_quiet_at(21 * 60 + 59));
+        assert!(cfg.is_quiet_at(22 * 60));
+        assert!(cfg.is_quiet_at(0));
+        assert!(cfg.is_quiet_at(8 * 60 + 59));
+        assert!(!cfg.is_quiet_at(9 * 60));
+
+        cfg.haptic_quiet_start = "13:00".into();
+        cfg.haptic_quiet_end = "15:30".into();
+        assert!(!cfg.is_quiet_at(12 * 60 + 59));
+        assert!(cfg.is_quiet_at(13 * 60));
+        assert!(cfg.is_quiet_at(15 * 60 + 29));
+        assert!(!cfg.is_quiet_at(15 * 60 + 30));
+
+        cfg.haptic_quiet_hours = false;
+        assert!(!cfg.is_quiet_at(14 * 60));
     }
 
     #[test]

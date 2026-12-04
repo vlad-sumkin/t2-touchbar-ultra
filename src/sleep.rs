@@ -30,12 +30,15 @@ pub fn watch() -> Result<(Receiver<SleepEvent>, UnixStream)> {
         .spawn(move || {
             let mut reported = false;
             loop {
-                if let Err(error) = listen(&sender, &mut wake_writer) {
-                    if !reported {
-                        eprintln!("t2-touchbar-ultra: sleep listener: {error:#}");
-                        reported = true;
+                match listen(&sender, &mut wake_writer) {
+                    Ok(()) => break,
+                    Err(error) => {
+                        if !reported {
+                            eprintln!("t2-touchbar-ultra: sleep listener: {error:#}");
+                            reported = true;
+                        }
+                        thread::sleep(Duration::from_secs(5));
                     }
-                    thread::sleep(Duration::from_secs(5));
                 }
             }
         })?;
