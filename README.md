@@ -3,11 +3,11 @@
 <img src="assets/icons/hicolor/scalable/apps/org.t2touchbarultra.gtk.svg" width="116" height="116" alt="T2 Touchbar Ultra" />
 
 # ✨ T2 Touchbar Ultra
-### Event-Driven OLED Touch Bar Daemon, Force Touch Mechanical Keyboard Haptics & Settings Studio for Apple T2 MacBooks on Linux
+### Event-Driven OLED Touch Bar Daemon, Force Touch Mechanical Keyboard Haptics & Settings Studio for Apple T2 MacBooks on Niri + Noctalia Shell
 
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![GTK4 + Libadwaita](https://img.shields.io/badge/Settings_UI-GTK4_%2B_Libadwaita-3584e4?style=for-the-badge&logo=gnome)](https://gtk.org/)
-[![Wayland / Niri](https://img.shields.io/badge/Compositor-Wayland_%2F_Niri-22c55e?style=for-the-badge)](#)
+[![Niri + Noctalia](https://img.shields.io/badge/Desktop-Niri_%2B_Noctalia-22c55e?style=for-the-badge)](#)
 [![HID Report 0x53](https://img.shields.io/badge/Taptic_Engine-HID_Report_0x53-ff8c00?style=for-the-badge)](#2-mechpad-mechanical-keyboard-haptics-hid-report-0x53)
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=for-the-badge)](LICENSE)
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <b>Single-threaded <code>poll()</code> OLED daemon with zero GTK bloat + 7 Force Touch switch acoustic profiles + native GTK4 control center</b><br>
-  Engineered specifically for Apple T2 MacBook Pro / Air running Wayland &amp; Niri on Arch Linux.
+  Engineered specifically for Apple T2 MacBook Pro / Air running Wayland with <b>Niri + Noctalia Shell</b> on Arch Linux.
 </p>
 
 </div>
@@ -33,6 +33,11 @@
 | **`t2-touchbar-ultra-greeter`** | Login-screen Touch Bar wrapper | Brings Function/Media keys to `greetd` sessions before user login |
 | **`MechPad` (`HID Report 0x53`)** | Trackpad Force Touch acoustic engine | 7 synthesized switch curves, stabilizer physics, `PrepareForSleep` auto-rebind, mute &amp; quiet hours |
 | **Smart Input &amp; Selection** | Online predictions, Copy Selected, Word Lookup &amp; Clipboard | Zero offline dictionaries, Wayland primary-selection tracking up to 64 KB, auto-clearing Copy icon |
+
+> [!NOTE]
+> **Built for Niri + Noctalia Shell:**
+> - **Niri** powers real-time workspace pills, open window tabs, window focusing, and single-tap keyboard layout cycling (`niri msg --json event-stream`, `niri msg action switch-layout next`).
+> - **Noctalia Shell** powers Touch Bar volume/brightness control (`noctalia msg volume-up/down`, `brightness-up/down`), coalesced native brightness OSD popups (`noctalia msg osd-show` / `brightness-osd`), and quick 3rd-layer commands (`screenshot-region`, launcher panels). When Noctalia is absent, volume and brightness seamlessly fall back to `wpctl` and `brightnessctl`.
 
 ---
 
@@ -81,7 +86,7 @@ Synthesizes physical mechanical keystrokes directly on the Apple T2 Force Touch 
 ### 4. Adaptive Layers, Release-Commit Swipes &amp; Touch ID
 - **Three Switchable Rows:** Media keys, Function keys (`F1..F12` via `Fn` hold or two-finger horizontal swipe), and Custom 3rd Layer (`Print`/`Ins`/`Del`/`Home`/`End`/`PgUp`/`PgDn` + custom `keys.toml` bindings).
 - **Adaptive Timeout Learning:** Dynamically tunes layer visibility (`5 s – 30 s`) based on user continuation behavior.
-- **Smooth Release-Commit 2/3-Finger Swipes (`50 px/step`):** Drag 2 or 3 fingers on the Touch Bar to adjust **Brightness** or **Volume** smoothly with live visual feedback and **commit changes to hardware only when fingers release** (eliminating display backlight flicker and audio step stutter). Adaptive haptics click every `1%` during slow gestures, throttle to `5%` ticks on fast swipes, and provide firm `0%`/`100%` stop detents.
+- **Smooth Release-Commit 2/3-Finger Swipes (`50 px/step`):** Drag 2 or 3 fingers on the Touch Bar to adjust **Brightness** or **Volume** smoothly with live visual feedback and **commit changes to hardware only when fingers release** (eliminating display backlight flicker and audio step stutter). Committed adjustments invoke `noctalia msg` with native Noctalia OSD popups (falling back automatically to `wpctl` / `brightnessctl`). Adaptive haptics click every `1%` during slow gestures, throttle to `5%` ticks on fast swipes, and provide firm `0%`/`100%` stop detents.
 - **Touch ID &amp; Greeter Integration:** Localized Touch ID prompt (`Changed` D-Bus signal integration) plus `t2-touchbar-ultra-greeter` for `greetd`.
 
 ### 5. T2 Touchbar Ultra Settings Studio (`GTK4 + Libadwaita`)
@@ -156,17 +161,24 @@ Ensure your Linux T2 kernel / DKMS modules are installed and loaded:
 | :--- | :--- |
 | `libinput` | Multi-touch Touch Bar digitizer &amp; host keyboard/trackpad event monitoring |
 | `freetype2`, `fontconfig` | High-DPI glyph rasterization, emoji rendering &amp; system font resolution |
-| `niri` | Wayland compositor IPC (`event-stream`, workspace/window tabs, layout switching) |
+| `niri` | Wayland compositor IPC (`event-stream`, workspace/window tabs, window focusing &amp; layout cycling) |
+| `noctalia-shell` *(AUR)* | **Noctalia Shell** (`noctalia` CLI) for Touch Bar volume/brightness adjustments, native OSD popups &amp; quick 3rd-layer shortcuts *(falls back automatically to `wpctl` / `brightnessctl` if omitted)* |
 | `wl-clipboard` | Primary-selection tracking (`wl-paste`), clipboard history &amp; Copy button (`wl-copy`) |
 | `wtype` | Wayland text injection for suggestions, emoji strip &amp; clipboard pasting |
 | `curl` | Online predictive typing &amp; highlighted word lookup queries |
-| `wireplumber` *(or `libpulse`)* | Volume / mute state &amp; changes via `wpctl` (`pactl` fallback if using PulseAudio) |
+| `wireplumber` *(or `libpulse`)* | Volume / mute telemetry and fallback control via `wpctl` (`pactl` fallback if using PulseAudio) |
 | `brightnessctl` | Display backlight brightness telemetry &amp; fallback control |
 | `gtk4`, `libadwaita` | Required only for the `t2-touchbar-ultra-settings` GUI application |
 
-Install all runtime packages on Arch Linux:
+Install all official repo runtime packages on Arch Linux:
 ```bash
 sudo pacman -S --needed libinput freetype2 fontconfig niri wl-clipboard wtype curl wireplumber brightnessctl gtk4 libadwaita
+```
+
+Install **Noctalia Shell** from the AUR (recommended for full volume/brightness &amp; OSD integration):
+```bash
+yay -S --needed noctalia-shell
+# or: paru -S --needed noctalia-shell
 ```
 
 ### 3. Build Dependencies (Building from Source)

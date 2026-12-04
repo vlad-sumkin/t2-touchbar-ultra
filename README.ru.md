@@ -3,11 +3,11 @@
 <img src="assets/icons/hicolor/scalable/apps/org.t2touchbarultra.gtk.svg" width="116" height="116" alt="T2 Touchbar Ultra" />
 
 # ✨ T2 Touchbar Ultra
-### Событийный OLED-демон Touch Bar, симулятор механических свитчей через Force Touch и центр настроек для MacBook Apple T2 на Linux
+### Событийный OLED-демон Touch Bar, симулятор механических свитчей через Force Touch и центр настроек для MacBook Apple T2 на Niri + Noctalia Shell
 
 [![Rust](https://img.shields.io/badge/Rust-2024_Edition-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![GTK4 + Libadwaita](https://img.shields.io/badge/Настройки_UI-GTK4_%2B_Libadwaita-3584e4?style=for-the-badge&logo=gnome)](https://gtk.org/)
-[![Wayland / Niri](https://img.shields.io/badge/Композитор-Wayland_%2F_Niri-22c55e?style=for-the-badge)](#)
+[![Niri + Noctalia](https://img.shields.io/badge/Среда-Niri_%2B_Noctalia-22c55e?style=for-the-badge)](#)
 [![HID Report 0x53](https://img.shields.io/badge/Taptic_Engine-HID_Report_0x53-ff8c00?style=for-the-badge)](#2-mechpad-механические-щелчки-клавиатуры-hid-report-0x53)
 [![Лицензия: GPL-3.0](https://img.shields.io/badge/Лицензия-GPL--3.0--or--later-blue?style=for-the-badge)](LICENSE)
 
@@ -15,7 +15,7 @@
 
 <p align="center">
   <b>Однопоточный событийный <code>poll()</code>-демон без GTK + 7 акустических профилей Force Touch + интерфейс на GTK4/Libadwaita</b><br>
-  Разработано для MacBook Pro / Air на чипе Apple T2 под управлением Wayland и Niri (Arch Linux).
+  Разработано для MacBook Pro / Air на чипе Apple T2 под управлением Wayland со связкой <b>Niri + Noctalia Shell</b> (Arch Linux).
 </p>
 
 </div>
@@ -33,6 +33,11 @@
 | **`t2-touchbar-ultra-greeter`** | Обёртка для экрана входа `greetd` | Обеспечивает работу функциональных и медиа-клавиш до авторизации |
 | **`MechPad` (`HID Report 0x53`)** | Акустический синтез через привод Force Touch | 7 профилей свитчей, физика стабилизаторов, восстановление после сна, защита по Mute и тихим часам |
 | **Умный ввод и выделение** | Онлайн-подсказки, копирование выделенного, словарь и буфер | Без оффлайн-словарей, отслеживание primary-выделения Wayland до 64 КБ, автоскрытие кнопки копирования |
+
+> [!NOTE]
+> **Создано специально под связку Niri + Noctalia Shell:**
+> - **Niri** отвечает за индикаторы воркспейсов в реальном времени, вкладки открытых окон, фокус окон и переключение раскладки одиночным касанием (`niri msg --json event-stream`, `niri msg action switch-layout next`).
+> - **Noctalia Shell** отвечает за управление громкостью и яркостью с тачбара (`noctalia msg volume-up/down`, `brightness-up/down`), объединяемые нативные OSD-уведомления яркости (`noctalia msg osd-show` / `brightness-osd`) и быстрые команды 3-го слоя (`screenshot-region`, панели лаунчера). Без Noctalia громкость и яркость автоматически переключаются на `wpctl` и `brightnessctl`.
 
 ---
 
@@ -81,7 +86,7 @@
 ### 4. Адаптивные слои, плавные свайпы и Touch ID
 - **Три слоя кнопок:** Медиа, ряд `F1..F12` (удержание `Fn` или свайп) и 3-й пользовательский слой (`Print`/`Ins`/`Del`/`Home`/`End`/`PgUp`/`PgDn` + команды из `keys.toml`).
 - **Адаптивные таймеры:** подстраивают длительность показа слоёв (`5 – 30 с`) под ваш ритм работы.
-- **Свайпы по отпусканию пальцев (`50 px/шаг`):** при движении 2 или 3 пальцев по тачбару интерфейс плавно предпросматривает уровень яркости или громкости, а фактическое изменение в системе применяется **после отпускания пальцев** — без мерцания экрана и заикания звука. Адаптивный отклик срабатывает на каждый `1%` при плавном жесте, сокращается до `5%` при быстром свайпе и даёт упор на `0%`/`100%`.
+- **Свайпы по отпусканию пальцев (`50 px/шаг`):** при движении 2 или 3 пальцев по тачбару интерфейс плавно предпросматривает уровень яркости или громкости, а фактическое изменение в системе применяется **после отпускания пальцев** — без мерцания экрана и заикания звука. Итоговое изменение отправляется через `noctalia msg` с нативными OSD-попапами Noctalia (с автоматическим откатом на `wpctl` / `brightnessctl`). Адаптивный отклик срабатывает на каждый `1%` при плавном жесте, сокращается до `5%` при быстром свайпе и даёт упор на `0%`/`100%`.
 - **Touch ID и экран входа (`greetd`):** локализованное приглашение Touch ID (сигнал D-Bus `Changed`) и обёртка `t2-touchbar-ultra-greeter`.
 
 ### 5. Графический центр настроек (`GTK4 + Libadwaita`)
@@ -156,17 +161,24 @@ word_lookup_timeout_sec = 60
 | :--- | :--- |
 | `libinput` | Чтение мультитача Touch Bar и отслеживание активности клавиатуры/трекпада |
 | `freetype2`, `fontconfig` | Отрисовка шрифтов высокой чёткости, эмодзи и подбор системного шрифта |
-| `niri` | Событийный IPC композитора (воркспейсы, окна, переключение раскладки) |
+| `niri` | Событийный IPC композитора (воркспейсы, окна, переключение фокуса и раскладки) |
+| `noctalia-shell` *(AUR)* | **Noctalia Shell** (`noctalia` CLI) — управление громкостью/яркостью, нативные OSD-уведомления и команды 3-го слоя *(при отсутствии автоматически заменяется на `wpctl` / `brightnessctl`)* |
 | `wl-clipboard` | Отслеживание выделения (`wl-paste`), буфер обмена и кнопка копирования (`wl-copy`) |
 | `wtype` | Ввод текста на Wayland при выборе подсказок, эмодзи и фрагментов буфера |
 | `curl` | Онлайн-подсказки слов и получение перевода/толкования выделенных слов |
-| `wireplumber` *(или `libpulse`)* | Управление громкостью и чтение Mute через `wpctl` (`pactl` для PulseAudio) |
-| `brightnessctl` | Получение и изменение яркости дисплея |
+| `wireplumber` *(или `libpulse`)* | Чтение громкости/Mute и резервное управление через `wpctl` (`pactl` для PulseAudio) |
+| `brightnessctl` | Получение и резервное изменение яркости дисплея |
 | `gtk4`, `libadwaita` | Необходимы для работы графического окна настроек `t2-touchbar-ultra-settings` |
 
-Команда установки всех runtime-пакетов в Arch Linux:
+Команда установки runtime-пакетов из официальных репозиториев Arch Linux:
 ```bash
 sudo pacman -S --needed libinput freetype2 fontconfig niri wl-clipboard wtype curl wireplumber brightnessctl gtk4 libadwaita
+```
+
+Установка **Noctalia Shell** из AUR (рекомендуется для полноценного OSD и управления с тачбара):
+```bash
+yay -S --needed noctalia-shell
+# или: paru -S --needed noctalia-shell
 ```
 
 ### 3. Зависимости для сборки из исходников
