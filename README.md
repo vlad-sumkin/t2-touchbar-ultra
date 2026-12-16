@@ -22,7 +22,7 @@
 
 ---
 
-## Features at a Glance
+## Features at a Glance:
 
 - **OLED Idle HUD:** clock, Niri workspaces &amp; open window tabs, 3-second cycling CPU/RAM/°C, Battery/Watts, Volume/Brightness, MPRIS scrubbable media capsule, and Pixel Shift.
 - **One-Tap Layout &amp; Context Actions:** single-tap `RU`/`EN` keyboard layout toggle, auto-clearing Copy Selected icon, and an on-demand Clipboard button in text inputs and terminals.
