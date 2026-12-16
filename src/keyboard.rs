@@ -180,6 +180,7 @@ impl VirtualKeyboard {
     pub fn type_text(&mut self, text: &str, layout: &str) -> Result<()> {
         for ch in text.chars() {
             self.type_char(ch, layout)?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
         Ok(())
     }

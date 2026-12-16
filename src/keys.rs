@@ -84,6 +84,25 @@ pub fn path() -> PathBuf {
         .join("t2-touchbar-ultra/keys.toml")
 }
 
+pub fn icons_dir() -> PathBuf {
+    if let Some(env_dir) = env::var_os("T2_TOUCHBAR_ULTRA_ICONS") {
+        return env_dir.into();
+    }
+    path()
+        .parent()
+        .map(|p| p.join("icons"))
+        .unwrap_or_else(|| PathBuf::from("icons"))
+}
+
+pub fn icon_search_dirs() -> Vec<PathBuf> {
+    vec![
+        icons_dir(),
+        PathBuf::from("./icons"),
+        PathBuf::from("/usr/share/t2-touchbar-ultra/icons"),
+        PathBuf::from("/etc/t2-touchbar-ultra/icons"),
+    ]
+}
+
 const TEMPLATE: &str = r#"# Personal keys for the third Touch Bar row (swipe with two fingers to reach it).
 # Restart after editing:  systemctl --user restart t2-touchbar-ultra
 #

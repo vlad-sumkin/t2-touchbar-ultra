@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod haptic;
+pub mod icon_studio;
 pub mod keys;
 pub mod levels;
 pub mod mechpad;

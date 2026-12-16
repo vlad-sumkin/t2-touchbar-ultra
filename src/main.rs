@@ -18,7 +18,7 @@ mod text_input;
 mod touchid;
 mod usb;
 
-use t2_touchbar_ultra::{config, haptic, keys, levels, mechpad, status, theme};
+use t2_touchbar_ultra::{config, haptic, icon_studio, keys, levels, mechpad, status, theme};
 
 use std::{
     collections::HashMap,
@@ -212,6 +212,14 @@ struct WordToast {
     is_fast: bool,
 }
 
+fn clipboard_paste_wtype_args(is_terminal: bool) -> &'static [&'static str] {
+    if is_terminal {
+        &["-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"]
+    } else {
+        &["-M", "ctrl", "-k", "v", "-m", "ctrl"]
+    }
+}
+
 enum AsyncUiCmd {
     CopyAndType {
         text: String,
@@ -220,6 +228,7 @@ enum AsyncUiCmd {
     },
     PasteFromClipboardHistory {
         text: String,
+        is_terminal: bool,
     },
     CopyText {
         text: String,
@@ -292,7 +301,7 @@ fn spawn_async_ui_worker() -> std::sync::mpsc::Sender<AsyncUiCmd> {
                             }
                         }
                     }
-                    AsyncUiCmd::PasteFromClipboardHistory { text } => {
+                    AsyncUiCmd::PasteFromClipboardHistory { text, is_terminal } => {
                         let prev_clip = Command::new("wl-paste")
                             .args(["-t", "text", "-n"])
                             .output()
@@ -311,7 +320,7 @@ fn spawn_async_ui_worker() -> std::sync::mpsc::Sender<AsyncUiCmd> {
                             let _ = child.wait();
                         }
                         let _ = Command::new("wtype")
-                            .args(["-M", "ctrl", "-k", "v", "-m", "ctrl"])
+                            .args(clipboard_paste_wtype_args(is_terminal))
                             .stdout(Stdio::null())
                             .stderr(Stdio::null())
                             .status();
@@ -377,6 +386,7 @@ struct MediaHold {
 enum IdleWidgetTap {
     KeyboardLayout,
     CopySelected,
+    OpenClipboard,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -481,6 +491,7 @@ struct Runtime {
     cached_is_agy: bool,
     cached_text_input_allowed: bool,
     cached_text_input_direct_target: bool,
+    cached_is_terminal: bool,
     cached_workspace: Option<niri::WorkspaceInfo>,
     next_idle_scroll_ms: Option<u64>,
     last_polled_step: Option<u64>,
@@ -499,6 +510,7 @@ struct Runtime {
     theme_path: std::path::PathBuf,
     last_theme_mtime: Option<std::time::SystemTime>,
     last_theme_check_ms: u64,
+    last_keys_fingerprint: u64,
     active_modifiers: std::collections::HashSet<u32>,
     predictor: Predictor,
     predict_wake: UnixStream,
@@ -507,6 +519,7 @@ struct Runtime {
     suggestions: Vec<String>,
     suggestions_active: bool,
     suggestions_manually_dismissed: bool,
+    clipboard_panel_active: bool,
     clipboard_expire_ms: Option<u64>,
     next_word_mode: bool,
     last_applied_word: Option<String>,
@@ -514,6 +527,10 @@ struct Runtime {
     repeat_key: Option<(u32, u64)>,
     text_input_focused: bool,
     text_input_has_surrounding: bool,
+    window_supports_text_input: bool,
+    text_input_has_selection: bool,
+    suggestions_context_key: Option<(bool, String)>,
+    suppress_surrounding_until_ms: u64,
     current_selection: Option<String>,
     media_scrubbing: Option<(u32, f64, bool)>,
     media_scrub_progress: Option<f32>,
@@ -554,18 +571,8 @@ impl Runtime {
         backlight.set(0)?;
         let physical_escape = config.physical_escape.unwrap_or_else(has_physical_escape);
         let custom_keys = keys::load();
-        let custom_items: Vec<renderer::CustomItem> = custom_keys
-            .iter()
-            .map(|key| {
-                let icon_name = key.icon.unwrap_or(key.label);
-                let svg = renderer::load_icon_svg(icon_name, 64, 44);
-                renderer::CustomItem {
-                    label: key.label,
-                    icon: key.icon,
-                    svg,
-                }
-            })
-            .collect();
+        let custom_items = build_custom_items(&custom_keys);
+        let last_keys_fingerprint = keys_and_icons_fingerprint();
         let custom_codes: Vec<Key> = custom_keys
             .iter()
             .flat_map(|key| key.keys().iter().copied())
@@ -589,7 +596,7 @@ impl Runtime {
         haptic.set_system_muted(init_vol.muted || init_vol.percent == Some(0));
         haptic.set_quiet_mode(config.is_quiet_now());
         let clipboard_enabled = config.clipboard_history;
-        let (cached_is_agy, cached_text_input_allowed, cached_text_input_direct_target) =
+        let (cached_is_agy, cached_text_input_allowed, cached_text_input_direct_target, cached_is_terminal) =
             compute_window_flags(&config, None);
         let (level_reader, level_wake) = LevelReader::spawn()?;
         level_wake.set_nonblocking(true)?;
@@ -682,6 +689,7 @@ impl Runtime {
             cached_is_agy,
             cached_text_input_allowed,
             cached_text_input_direct_target,
+            cached_is_terminal,
             cached_workspace: None,
             next_idle_scroll_ms: None,
             last_polled_step: None,
@@ -700,6 +708,7 @@ impl Runtime {
             theme_path,
             last_theme_mtime,
             last_theme_check_ms: 0,
+            last_keys_fingerprint,
             active_modifiers: std::collections::HashSet::new(),
             predictor,
             predict_wake,
@@ -708,6 +717,7 @@ impl Runtime {
             suggestions: Vec::new(),
             suggestions_active: false,
             suggestions_manually_dismissed: false,
+            clipboard_panel_active: false,
             clipboard_expire_ms: None,
             next_word_mode: false,
             last_applied_word: None,
@@ -715,6 +725,10 @@ impl Runtime {
             repeat_key: None,
             text_input_focused: false,
             text_input_has_surrounding: false,
+            window_supports_text_input: false,
+            text_input_has_selection: false,
+            suggestions_context_key: None,
+            suppress_surrounding_until_ms: 0,
             current_selection: None,
             media_scrubbing: None,
             media_scrub_progress: None,
@@ -748,6 +762,16 @@ impl Runtime {
                 self.next_idle_refresh_ms = 0;
                 self.next_idle_scroll_ms = Some(now_ms);
                 if self.visible {
+                    self.present_keys()?;
+                }
+            }
+            let fp = keys_and_icons_fingerprint();
+            if fp != self.last_keys_fingerprint {
+                self.last_keys_fingerprint = fp;
+                renderer::clear_svg_cache();
+                self.custom_keys = keys::load();
+                self.custom_items = build_custom_items(&self.custom_keys);
+                if self.visible && self.state.mode == Mode::Special {
                     self.present_keys()?;
                 }
             }
@@ -833,6 +857,14 @@ impl Runtime {
                     self.physical_escape,
                     self.emoji_scroll_offset,
                 );
+            } else if self.clipboard_panel_active {
+                let clip_entries = self.clipboard_manager.items();
+                let clip_quick = if self.current_selection.is_some() {
+                    renderer::QuickAction::Copy
+                } else {
+                    renderer::QuickAction::None
+                };
+                self.layout = Layout::clipboard_panel(self.canvas.width, &clip_entries, clip_quick);
             } else {
                 let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
                 let prefix = if self.next_word_mode {
@@ -840,18 +872,12 @@ impl Runtime {
                 } else {
                     ctx.current_prefix.as_str()
                 };
-                let clip_entries = if self.suggestions.is_empty() && prefix.is_empty() {
-                    self.clipboard_manager.items()
-                } else {
-                    Vec::new()
-                };
                 self.layout = Layout::suggestions(
                     self.canvas.width,
                     &self.suggestions,
                     prefix,
                     self.physical_escape,
-                    &clip_entries,
-                    self.current_selection.is_some(),
+                    self.idle_quick_action(),
                 );
             }
             self.canvas.keys(&self.layout, self.active_button);
@@ -1122,7 +1148,7 @@ impl Runtime {
             cpu_percent,
             cpu_temp,
             self.cached_keyboard_layout.as_deref(),
-            self.current_selection.is_some(),
+            self.idle_quick_action(),
             shift,
             now,
         );
@@ -1381,6 +1407,10 @@ impl Runtime {
                             self.contacts.insert(slot, Contact::Cancelled);
                             return self.copy_selected_text();
                         }
+                        Action::OpenClipboard => {
+                            self.contacts.insert(slot, Contact::Cancelled);
+                            return self.open_clipboard_panel(now);
+                        }
                         _ => {}
                     }
                 }
@@ -1413,6 +1443,13 @@ impl Runtime {
                     .is_some_and(|(l, r)| x >= f64::from(l) && x <= f64::from(r))
             {
                 Some((IdleWidgetTap::CopySelected, x))
+            } else if self.can_show_clipboard_button()
+                && self
+                    .canvas
+                    .status_clipboard_button
+                    .is_some_and(|(l, r)| x >= f64::from(l) && x <= f64::from(r))
+            {
+                Some((IdleWidgetTap::OpenClipboard, x))
             } else {
                 None
             }
@@ -1639,8 +1676,13 @@ impl Runtime {
     }
 
     fn is_text_input_target_active(&self) -> bool {
-        self.cached_text_input_allowed
-            && (self.text_input_focused || self.cached_is_agy || self.cached_text_input_direct_target)
+        is_text_input_target_active_flags(
+            self.cached_text_input_allowed,
+            self.window_supports_text_input,
+            self.text_input_focused,
+            self.cached_is_agy,
+            self.cached_text_input_direct_target,
+        )
     }
 
     fn active_window_changed(&mut self, win: Option<niri::ActiveWindow>) -> Result<()> {
@@ -1649,17 +1691,25 @@ impl Runtime {
             (None, None) => false,
             _ => true,
         };
-        let (is_agy, allowed, direct_target) = compute_window_flags(&self.config, win.as_ref());
+        let (is_agy, allowed, direct_target, is_terminal) = compute_window_flags(&self.config, win.as_ref());
         self.cached_is_agy = is_agy;
         self.cached_text_input_allowed = allowed;
         self.cached_text_input_direct_target = direct_target;
+        self.cached_is_terminal = is_terminal;
         self.active_window = win;
         if window_changed {
             self.repeat_key = None;
             self.text_input_focused = false;
             self.text_input_has_surrounding = false;
+            self.window_supports_text_input = false;
+            self.text_input_has_selection = false;
+            self.suggestions_context_key = None;
+            self.suppress_surrounding_until_ms = 0;
             self.suggestions_manually_dismissed = false;
+            self.clipboard_panel_active = false;
             self.clipboard_expire_ms = None;
+            self.next_word_mode = false;
+            self.last_applied_word = None;
             self.input_chars.clear();
             self.cursor_pos = 0;
             if self.suggestions_active {
@@ -1670,17 +1720,10 @@ impl Runtime {
         if !self.is_text_input_allowed() {
             self.text_input_focused = false;
         }
-        if self.config.idle_status_bar
-            && !self.visible
-            && !self.suggestions_active
-            && self.touch_id == TouchIdState::Idle
-            && !self.overlay_shown
-            && self.swipe.is_none()
-            && self.toast.is_none()
-            && !self.idle_sleeping
-            && self.current_track.is_none()
-        {
-            self.render_idle_bar()?;
+        if self.current_track.is_none() {
+            self.refresh_idle_quick_action()?;
+        } else if window_changed {
+            self.refresh_idle_quick_action()?;
         }
         Ok(())
     }
@@ -1722,20 +1765,11 @@ impl Runtime {
         if self.suggestions_active {
             self.dismiss_suggestions()?;
         }
+        self.clipboard_panel_active = false;
+        self.clipboard_expire_ms = None;
         self.cached_workspace = ws;
         self.clear_selection(self.now_ms())?;
-        if self.config.idle_status_bar
-            && !self.visible
-            && !self.suggestions_active
-            && self.touch_id == TouchIdState::Idle
-            && !self.overlay_shown
-            && self.swipe.is_none()
-            && self.toast.is_none()
-            && !self.idle_sleeping
-            && self.current_track.is_none()
-        {
-            self.render_idle_bar()?;
-        }
+        self.refresh_idle_quick_action()?;
         Ok(())
     }
 
@@ -1956,7 +1990,7 @@ impl Runtime {
                 cpu_percent,
                 cpu_temp,
                 self.cached_keyboard_layout.as_deref(),
-                self.current_selection.is_some(),
+                self.idle_quick_action(),
                 shift,
                 now,
             );
@@ -2032,6 +2066,56 @@ impl Runtime {
         self.render_word_toast(now)
     }
 
+    fn can_show_clipboard_button(&self) -> bool {
+        self.config.clipboard_history
+            && self.clipboard_manager.has_items()
+            && (self.is_text_input_target_active() || self.cached_is_terminal)
+    }
+
+    fn idle_quick_action(&self) -> renderer::QuickAction {
+        if self.current_selection.is_some() {
+            renderer::QuickAction::Copy
+        } else if self.can_show_clipboard_button() {
+            renderer::QuickAction::Clipboard
+        } else {
+            renderer::QuickAction::None
+        }
+    }
+
+    fn refresh_idle_quick_action(&mut self) -> Result<()> {
+        if !self.visible
+            && !self.suggestions_active
+            && !self.color_picker_active
+            && self.word_toast.is_none()
+            && self.touch_id == TouchIdState::Idle
+            && !self.overlay_shown
+            && self.swipe.is_none()
+            && self.level_kind.is_none()
+            && self.toast.is_none()
+            && self.overlay_hide_ms.is_none()
+            && self.config.idle_status_bar
+            && !self.idle_sleeping
+        {
+            return self.render_idle_bar();
+        }
+        Ok(())
+    }
+
+    fn open_clipboard_panel(&mut self, now: u64) -> Result<()> {
+        if !self.config.clipboard_history || !self.clipboard_manager.has_items() {
+            return Ok(());
+        }
+        self.clipboard_panel_active = true;
+        self.suggestions_active = true;
+        self.emoji_strip_active = false;
+        self.color_picker_active = false;
+        self.suggestions_manually_dismissed = false;
+        self.clipboard_expire_ms = Some(now + self.config.clipboard_timeout_sec * 1000);
+        self.backlight.set(self.config.active_brightness)?;
+        self.haptic.suggestion_tap();
+        self.present_keys()
+    }
+
     fn copy_selected_text(&mut self) -> Result<()> {
         let Some(text) = self.current_selection.clone() else {
             return Ok(());
@@ -2058,20 +2142,7 @@ impl Runtime {
         if self.suggestions_active && !self.emoji_strip_active && !self.color_picker_active {
             return self.present_keys();
         }
-        if !self.visible
-            && !self.suggestions_active
-            && !self.color_picker_active
-            && self.touch_id == TouchIdState::Idle
-            && self.swipe.is_none()
-            && self.level_kind.is_none()
-            && self.toast.is_none()
-            && self.overlay_hide_ms.is_none()
-            && self.config.idle_status_bar
-            && !self.idle_sleeping
-        {
-            return self.render_idle_bar();
-        }
-        Ok(())
+        self.refresh_idle_quick_action()
     }
 
     fn begin_level(&mut self, kind: LevelKind) -> Result<()> {
@@ -2839,6 +2910,9 @@ impl Runtime {
             Action::CopySelected => {
                 return self.copy_selected_text();
             }
+            Action::OpenClipboard => {
+                return self.open_clipboard_panel(now);
+            }
             Action::Suggestion(sug_idx) => {
                 return self.apply_suggestion(sug_idx, now);
             }
@@ -2880,6 +2954,7 @@ impl Runtime {
                     self.haptic.suggestion_tap();
                     let _ = self.async_cmd_tx.send(AsyncUiCmd::PasteFromClipboardHistory {
                         text: text.clone(),
+                        is_terminal: self.cached_is_terminal,
                     });
                 }
                 return Ok(());
@@ -2900,13 +2975,63 @@ impl Runtime {
         self.present_keys()
     }
 
+    fn hide_suggestions_for_pending(&mut self) -> Result<()> {
+        self.suggestions.clear();
+        self.suggestions_context_key = None;
+        self.active_button = None;
+        if self.suggestions_active && !self.emoji_strip_active && !self.clipboard_panel_active {
+            self.suggestions_active = false;
+            if self.visible {
+                self.present_keys()?;
+            } else if self.config.idle_status_bar {
+                self.render_idle_bar()?;
+            } else {
+                self.go_dark(false)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_input_tracking(&mut self) -> Result<()> {
+        self.repeat_key = None;
+        self.input_chars.clear();
+        self.cursor_pos = 0;
+        self.next_word_mode = false;
+        self.last_applied_word = None;
+        self.suggestions_context_key = None;
+        self.text_input_has_selection = false;
+        self.suggestions.clear();
+        if self.suggestions_active && !self.emoji_strip_active && !self.clipboard_panel_active {
+            self.dismiss_suggestions()?;
+        }
+        Ok(())
+    }
+
     fn refresh_suggestions_from_context(&mut self) -> Result<()> {
         let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
+        if !self.next_word_mode && ctx.current_prefix.chars().count() < 3 {
+            self.suggestions.clear();
+            self.suggestions_context_key = None;
+            if self.suggestions_active && !self.emoji_strip_active && !self.clipboard_panel_active {
+                self.dismiss_suggestions()?;
+            }
+            return Ok(());
+        }
+
         let layout = self.current_layout_code();
-        let (prefix, prev) = if self.next_word_mode {
-            ("", self.last_applied_word.as_deref())
+        let (prefix, prev, ctx_key) = if self.next_word_mode {
+            let key = self
+                .last_applied_word
+                .as_deref()
+                .map(|w| (true, w.trim().to_lowercase()));
+            ("", self.last_applied_word.as_deref(), key)
         } else {
-            (ctx.current_prefix.as_str(), ctx.previous_word.as_deref())
+            let clean = ctx.current_prefix.trim().to_lowercase();
+            (
+                ctx.current_prefix.as_str(),
+                ctx.previous_word.as_deref(),
+                Some((false, clean)),
+            )
         };
         let nexts = if self.config.predictive_typing {
             self.predictor.suggest(prefix, prev, layout)
@@ -2917,28 +3042,38 @@ impl Runtime {
             && self.predictor.is_pending(prefix, prev, layout);
 
         if nexts.is_empty() && pending_online {
-            // Wait quietly for the online response without flickering an empty strip.
-            if self.suggestions_active && !self.suggestions.is_empty() {
+            let can_keep_existing = !self.next_word_mode
+                && match (&self.suggestions_context_key, &ctx_key) {
+                    (Some((false, old_p)), Some((false, new_p))) => new_p.starts_with(old_p),
+                    _ => false,
+                };
+            if can_keep_existing && self.suggestions_active && !self.suggestions.is_empty() {
                 self.present_keys()?;
+            } else {
+                self.hide_suggestions_for_pending()?;
             }
             return Ok(());
         }
 
         self.suggestions = nexts;
-        if self.suggestions.is_empty() && !self.emoji_strip_active && self.suggestions_active {
-            if ctx.current_prefix.is_empty()
-                && self.is_text_input_target_active()
-                && self.config.clipboard_history
-                && !self.clipboard_manager.items().is_empty()
-            {
-                if self.clipboard_expire_ms.is_none() {
-                    let now = self.now_ms();
-                    self.clipboard_expire_ms =
-                        Some(now + self.config.clipboard_timeout_sec * 1000);
-                }
+        self.suggestions_context_key = if self.suggestions.is_empty() {
+            None
+        } else {
+            ctx_key
+        };
+        if self.clipboard_panel_active {
+            if !self.suggestions.is_empty() {
+                self.clipboard_panel_active = false;
+                self.clipboard_expire_ms = None;
                 self.present_keys()?;
-                return Ok(());
+            } else if self.config.clipboard_history && self.clipboard_manager.has_items() {
+                self.present_keys()?;
+            } else {
+                self.dismiss_suggestions()?;
             }
+            return Ok(());
+        }
+        if self.suggestions.is_empty() && !self.emoji_strip_active && self.suggestions_active {
             self.dismiss_suggestions()?;
             return Ok(());
         }
@@ -2956,6 +3091,7 @@ impl Runtime {
             || self.suggestions_manually_dismissed
             || self.color_picker_active
             || self.touch_id != TouchIdState::Idle
+            || self.text_input_has_selection
             || !self.is_text_input_target_active()
         {
             return Ok(());
@@ -2965,73 +3101,117 @@ impl Runtime {
             return Ok(());
         }
         let layout = self.current_layout_code();
-        let (prefix, prev) = if self.next_word_mode {
-            ("", self.last_applied_word.as_deref())
+        let (prefix, prev, ctx_key) = if self.next_word_mode {
+            let key = self
+                .last_applied_word
+                .as_deref()
+                .map(|w| (true, w.trim().to_lowercase()));
+            ("", self.last_applied_word.as_deref(), key)
         } else {
-            (ctx.current_prefix.as_str(), ctx.previous_word.as_deref())
+            (
+                ctx.current_prefix.as_str(),
+                ctx.previous_word.as_deref(),
+                Some((false, ctx.current_prefix.trim().to_lowercase())),
+            )
         };
         let nexts = self.predictor.suggest(prefix, prev, layout);
         if !nexts.is_empty() {
             self.suggestions = nexts;
+            self.suggestions_context_key = ctx_key;
+            self.clipboard_panel_active = false;
             self.clipboard_expire_ms = None;
             if !self.suggestions_active {
                 self.suggestions_active = true;
                 self.backlight.set(self.config.active_brightness)?;
             }
             self.present_keys()?;
-        } else if self.suggestions_active && !self.emoji_strip_active {
-            self.refresh_suggestions_from_context()?;
+        } else if self.suggestions_active && !self.emoji_strip_active && !self.clipboard_panel_active {
+            self.dismiss_suggestions()?;
         }
         Ok(())
     }
 
-    fn apply_suggestion(&mut self, idx: usize, _now: u64) -> Result<()> {
+    fn apply_suggestion(&mut self, idx: usize, now: u64) -> Result<()> {
+        if self.text_input_has_selection {
+            self.dismiss_suggestions()?;
+            return Ok(());
+        }
         let Some(word) = self.suggestions.get(idx).cloned() else {
             return Ok(());
         };
         let layout = self.current_layout_code();
+        let is_next_word_ctx =
+            matches!(self.suggestions_context_key, Some((true, _))) || self.next_word_mode;
 
-        let (text_to_type, replace_start, replace_end) = if self.next_word_mode {
-            let needs_space = self.cursor_pos > 0
-                && self.cursor_pos <= self.input_chars.len()
-                && !self.input_chars[self.cursor_pos - 1].is_whitespace();
-            let text = if needs_space {
-                format!(" {}", word)
+        if is_next_word_ctx {
+            let safe_cursor = self.cursor_pos.min(self.input_chars.len());
+            let needs_space =
+                safe_cursor > 0 && !self.input_chars[safe_cursor - 1].is_whitespace();
+            let text_to_type = if needs_space {
+                format!(" {word}")
             } else {
                 word.clone()
             };
-            (text, self.cursor_pos, self.cursor_pos)
+            self.keyboard.type_text(&text_to_type, layout)?;
+            let word_chars: Vec<char> = text_to_type.chars().collect();
+            self.input_chars
+                .splice(safe_cursor..safe_cursor, word_chars.iter().copied());
+            self.cursor_pos = safe_cursor + word_chars.len();
         } else {
             let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
-            let backspaces = self.cursor_pos.saturating_sub(ctx.word_start);
+            let expected_ok = self.suggestions_context_key.as_ref().is_none_or(|&(is_next, ref expected)| {
+                !is_next && ctx.current_prefix.trim().to_lowercase() == *expected
+            });
+            if ctx.current_prefix.is_empty() || !expected_ok {
+                self.refresh_suggestions_from_context()?;
+                return Ok(());
+            }
+            let (backspaces, deletes, text_to_type) = compute_word_replacement(
+                &self.input_chars,
+                self.cursor_pos,
+                ctx.word_start,
+                ctx.word_end,
+                &word,
+            );
             if backspaces > 0 {
                 self.keyboard.tap_backspaces(backspaces)?;
             }
-            let deletes = ctx.word_end.saturating_sub(self.cursor_pos);
             if deletes > 0 {
                 self.keyboard.tap_deletes(deletes)?;
             }
-            (word.clone(), ctx.word_start, ctx.word_end)
-        };
+            if (backspaces > 0 || deletes > 0) && !text_to_type.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            if !text_to_type.is_empty() {
+                self.keyboard.type_text(&text_to_type, layout)?;
+            }
+            let word_chars: Vec<char> = word.chars().collect();
+            let end = ctx.word_end.min(self.input_chars.len());
+            let start = ctx.word_start.min(end);
+            self.input_chars.splice(start..end, word_chars.iter().copied());
+            self.cursor_pos = start + word_chars.len();
+        }
 
-        self.keyboard.type_text(&text_to_type, layout)?;
-
-        let word_chars: Vec<char> = text_to_type.chars().collect();
-        let end = replace_end.min(self.input_chars.len());
-        let start = replace_start.min(end);
-        self.input_chars.splice(start..end, word_chars.iter().copied());
-        self.cursor_pos = start + word_chars.len();
-
+        self.suppress_surrounding_until_ms = now + 200;
         self.haptic.suggestion_tap();
 
-        // Keep suggestions strip active and offer next-word predictions
+        // Keep suggestions strip active only if real next-word predictions are already ready;
+        // if an online lookup is in flight, hide old chips until on_predict_responses_ready fires.
         let nexts = self.predictor.suggest("", Some(&word), layout);
-        self.suggestions = nexts;
-        self.suggestions_active = true;
+        let pending_online = self.predictor.is_pending("", Some(&word), layout);
         self.next_word_mode = true;
-        self.last_applied_word = Some(word);
+        self.last_applied_word = Some(word.clone());
         self.active_button = None;
-        self.present_keys()?;
+        if !nexts.is_empty() {
+            self.suggestions = nexts;
+            self.suggestions_context_key = Some((true, word.to_lowercase()));
+            self.suggestions_active = true;
+            self.present_keys()?;
+        } else if pending_online {
+            self.hide_suggestions_for_pending()?;
+        } else {
+            self.dismiss_suggestions()?;
+        }
         Ok(())
     }
 
@@ -3040,9 +3220,11 @@ impl Runtime {
             return Ok(());
         }
         self.suggestions_active = false;
+        self.clipboard_panel_active = false;
         self.clipboard_expire_ms = None;
         self.next_word_mode = false;
         self.last_applied_word = None;
+        self.suggestions_context_key = None;
         self.emoji_strip_active = false;
         self.emoji_scroll_offset = 0.0;
         self.emoji_scroll_active = false;
@@ -3059,18 +3241,6 @@ impl Runtime {
         Ok(())
     }
 
-    fn paste_clipboard(&mut self) -> Result<()> {
-        // Use the most recent entry from the event-driven ClipboardManager (0ms, no main-thread wl-paste).
-        if let Some(pasted) = self.clipboard_manager.items().into_iter().next() {
-            let clean_pasted: String = pasted.chars().filter(|&c| c != '\r').take(512).collect();
-            if !clean_pasted.is_empty() {
-                self.insert_input_str(&clean_pasted);
-                self.refresh_suggestions_from_context()?;
-            }
-        }
-        Ok(())
-    }
-
     fn on_pointer_click(&mut self, button: u32) -> Result<()> {
         let now = self.now_ms();
         self.on_keyboard_or_trackpad_activity(now)?;
@@ -3080,14 +3250,15 @@ impl Runtime {
         if !self.is_text_input_allowed() {
             return Ok(());
         }
-        self.next_word_mode = false;
-        self.last_applied_word = None;
-        if self.suggestions_active {
-            // Reset pending typing token without blocking the main thread on wl-paste.
-            self.input_chars.clear();
-            self.cursor_pos = 0;
-            self.text_input_has_surrounding = false;
-            self.refresh_suggestions_from_context()?;
+        if self.text_input_has_surrounding {
+            self.next_word_mode = false;
+            self.last_applied_word = None;
+            self.suggestions_context_key = None;
+            if self.suggestions_active && !self.emoji_strip_active && !self.clipboard_panel_active {
+                self.dismiss_suggestions()?;
+            }
+        } else {
+            self.reset_input_tracking()?;
         }
         Ok(())
     }
@@ -3106,6 +3277,7 @@ impl Runtime {
     fn keyboard_key_event(&mut self, key_code: u32, pressed: bool) -> Result<()> {
         let now = self.now_ms();
         if pressed {
+            self.suppress_surrounding_until_ms = 0;
             self.on_keyboard_or_trackpad_activity(now)?;
         }
 
@@ -3162,6 +3334,7 @@ impl Runtime {
         match key {
             Key::Enter => {
                 self.repeat_key = None;
+                self.clipboard_panel_active = false;
                 self.clipboard_expire_ms = None;
                 self.input_chars.clear();
                 self.cursor_pos = 0;
@@ -3173,6 +3346,7 @@ impl Runtime {
             }
             Key::Esc | Key::Tab => {
                 self.repeat_key = None;
+                self.clipboard_panel_active = false;
                 self.clipboard_expire_ms = None;
                 self.input_chars.clear();
                 self.cursor_pos = 0;
@@ -3188,6 +3362,14 @@ impl Runtime {
             }
             Key::Left => {
                 if !self.is_text_input_target_active() {
+                    return Ok(());
+                }
+                self.next_word_mode = false;
+                self.last_applied_word = None;
+                if self.shift_down
+                    || (!self.text_input_has_surrounding && (has_ctrl || has_alt || has_meta))
+                {
+                    self.reset_input_tracking()?;
                     return Ok(());
                 }
                 if has_meta {
@@ -3208,6 +3390,14 @@ impl Runtime {
                 if !self.is_text_input_target_active() {
                     return Ok(());
                 }
+                self.next_word_mode = false;
+                self.last_applied_word = None;
+                if self.shift_down
+                    || (!self.text_input_has_surrounding && (has_ctrl || has_alt || has_meta))
+                {
+                    self.reset_input_tracking()?;
+                    return Ok(());
+                }
                 if has_meta {
                     self.cursor_pos = self.input_chars.len();
                 } else if has_ctrl || has_alt {
@@ -3222,25 +3412,38 @@ impl Runtime {
                 }
                 self.refresh_suggestions_from_context()?;
             }
-            Key::Home | Key::Up => {
+            Key::Home | Key::End => {
                 if !self.is_text_input_target_active() {
                     return Ok(());
                 }
-                self.cursor_pos = 0;
+                self.next_word_mode = false;
+                self.last_applied_word = None;
+                if self.shift_down || !self.text_input_has_surrounding {
+                    self.reset_input_tracking()?;
+                    return Ok(());
+                }
+                if key == Key::Home {
+                    self.cursor_pos = 0;
+                } else {
+                    self.cursor_pos = self.input_chars.len();
+                }
                 self.refresh_suggestions_from_context()?;
             }
-            Key::End | Key::Down => {
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
                 if !self.is_text_input_target_active() {
                     return Ok(());
                 }
-                self.cursor_pos = self.input_chars.len();
-                self.refresh_suggestions_from_context()?;
+                self.reset_input_tracking()?;
             }
             Key::Backspace => {
                 if !self.is_text_input_target_active() {
                     return Ok(());
                 }
                 self.suggestions_manually_dismissed = false;
+                if !self.text_input_has_surrounding && (has_ctrl || has_alt || has_meta) {
+                    self.reset_input_tracking()?;
+                    return Ok(());
+                }
                 if has_meta {
                     self.input_chars.drain(..self.cursor_pos);
                     self.cursor_pos = 0;
@@ -3267,6 +3470,10 @@ impl Runtime {
                     return Ok(());
                 }
                 self.suggestions_manually_dismissed = false;
+                if !self.text_input_has_surrounding && (has_ctrl || has_alt || has_meta) {
+                    self.reset_input_tracking()?;
+                    return Ok(());
+                }
                 if has_meta {
                     self.input_chars.drain(self.cursor_pos..);
                 } else if has_ctrl || has_alt {
@@ -3291,23 +3498,56 @@ impl Runtime {
                     return Ok(());
                 }
                 self.suggestions_manually_dismissed = false;
+                let safe_cursor = self.cursor_pos.min(self.input_chars.len());
+                let preceded_by_word =
+                    safe_cursor > 0 && predict::is_word_char(self.input_chars[safe_cursor - 1]);
                 self.insert_input_str(" ");
-                if self.suggestions_active {
+                self.suggestions.clear();
+                self.suggestions_context_key = None;
+                if preceded_by_word && self.config.predictive_typing {
+                    let ctx = extract_context_at_cursor(&self.input_chars, self.cursor_pos);
+                    if ctx.current_prefix.is_empty()
+                        && let Some(prev) = ctx.previous_word
+                    {
+                        self.next_word_mode = true;
+                        self.last_applied_word = Some(prev);
+                        self.refresh_suggestions_from_context()?;
+                        if !self.suggestions.is_empty() && !self.suggestions_active {
+                            self.suggestions_active = true;
+                            self.backlight.set(self.config.active_brightness)?;
+                            self.present_keys()?;
+                        }
+                    } else {
+                        self.next_word_mode = false;
+                        self.last_applied_word = None;
+                        self.dismiss_suggestions()?;
+                    }
+                } else {
                     self.next_word_mode = false;
-                    self.refresh_suggestions_from_context()?;
+                    self.last_applied_word = None;
+                    self.dismiss_suggestions()?;
                 }
             }
             Key::Insert => {
-                if self.shift_down && self.is_text_input_target_active() {
-                    self.paste_clipboard()?;
+                if self.shift_down
+                    && self.is_text_input_target_active()
+                    && !self.text_input_has_surrounding
+                {
+                    self.reset_input_tracking()?;
                 }
             }
             other => {
                 if has_ctrl || has_meta {
-                    if other == Key::V && self.is_text_input_target_active() {
-                        self.paste_clipboard()?;
-                    } else if other == Key::C || other == Key::A || other == Key::Z || other == Key::X {
-                        // Keep suggestions alive on common editing shortcuts
+                    if matches!(other, Key::A | Key::X | Key::Z | Key::Y)
+                        && self.is_text_input_target_active()
+                    {
+                        self.reset_input_tracking()?;
+                    } else if other == Key::V && self.is_text_input_target_active() {
+                        if !self.text_input_has_surrounding {
+                            self.reset_input_tracking()?;
+                        }
+                    } else if other == Key::C {
+                        // Keep suggestions alive on copy
                     }
                     return Ok(());
                 }
@@ -3658,6 +3898,9 @@ impl Runtime {
                             IdleWidgetTap::CopySelected => {
                                 self.copy_selected_text()?;
                             }
+                            IdleWidgetTap::OpenClipboard => {
+                                self.open_clipboard_panel(now)?;
+                            }
                         }
                     } else if pending.dark && pending.button.is_some() {
                         self.keyboard.press(Key::Esc)?;
@@ -3669,7 +3912,7 @@ impl Runtime {
                         self.wake(true)?;
                     } else if let Some(index) = pending.button {
                         let is_emoji_or_sug = self.layout.buttons.get(index)
-                            .is_some_and(|b| matches!(b.action, Action::Suggestion(_) | Action::Emoji(_) | Action::ToggleEmojiStrip | Action::OpenColorPicker | Action::Punctuation(_) | Action::Clipboard(_)));
+                            .is_some_and(|b| matches!(b.action, Action::Suggestion(_) | Action::Emoji(_) | Action::ToggleEmojiStrip | Action::OpenColorPicker | Action::OpenClipboard | Action::Punctuation(_) | Action::Clipboard(_)));
                         self.press_button(index, now)?;
                         if !is_emoji_or_sug {
                             self.keyboard.release()?;
@@ -4036,8 +4279,14 @@ impl Runtime {
         if let Some((key_code, due_ms)) = self.repeat_key {
             if now >= due_ms {
                 if let Some(key) = code_to_key(key_code) {
-                    self.execute_key_action(key, key_code)?;
-                    self.repeat_key = Some((key_code, now + 40));
+                    if self.text_input_has_surrounding {
+                        self.repeat_key = None;
+                    } else if matches!(key, Key::Backspace | Key::Delete | Key::Left | Key::Right) {
+                        self.reset_input_tracking()?;
+                    } else {
+                        self.execute_key_action(key, key_code)?;
+                        self.repeat_key = Some((key_code, now + 40));
+                    }
                 } else {
                     self.repeat_key = None;
                 }
@@ -4737,29 +4986,46 @@ fn main() -> Result<()> {
                 while let Ok(event) = rx.try_recv() {
                     match event {
                         TextInputEvent::Activated => {
+                            runtime.window_supports_text_input = true;
                             runtime.text_input_focused = true;
+                            runtime.text_input_has_selection = false;
                             runtime.suggestions_manually_dismissed = false;
-                            if runtime.is_text_input_allowed() {
-                                if runtime.config.clipboard_history
-                                    && !runtime.clipboard_manager.items().is_empty()
-                                {
-                                    runtime.suggestions_active = true;
-                                    let _ = runtime.backlight.set(runtime.config.active_brightness);
-                                }
+                            if runtime.suggestions_active {
                                 let _ = runtime.refresh_suggestions_from_context();
+                            } else {
+                                let _ = runtime.refresh_idle_quick_action();
                             }
                         }
                         TextInputEvent::Deactivated => {
+                            runtime.window_supports_text_input = true;
                             runtime.text_input_focused = false;
                             runtime.text_input_has_surrounding = false;
+                            runtime.text_input_has_selection = false;
+                            runtime.clipboard_panel_active = false;
+                            runtime.clipboard_expire_ms = None;
+                            runtime.next_word_mode = false;
+                            runtime.last_applied_word = None;
+                            runtime.suggestions_context_key = None;
                             runtime.suggestions_manually_dismissed = false;
                             if runtime.suggestions_active && !runtime.is_agy_active() {
                                 let _ = runtime.dismiss_suggestions();
+                            } else {
+                                let _ = runtime.refresh_idle_quick_action();
                             }
                         }
-                        TextInputEvent::SurroundingText { text, cursor } => {
+                        TextInputEvent::SurroundingText { text, cursor, anchor } => {
+                            let was_focused = runtime.text_input_focused;
+                            runtime.window_supports_text_input = true;
                             runtime.text_input_focused = true;
                             runtime.text_input_has_surrounding = true;
+                            if !was_focused {
+                                let _ = runtime.refresh_idle_quick_action();
+                            }
+                            let has_selection = cursor != anchor;
+                            runtime.text_input_has_selection = has_selection;
+                            if loop_now_ms < runtime.suppress_surrounding_until_ms {
+                                continue;
+                            }
                             let byte_idx = cursor.min(text.len());
                             let mut safe_idx = byte_idx;
                             while safe_idx > 0 && !text.is_char_boundary(safe_idx) {
@@ -4771,24 +5037,67 @@ fn main() -> Result<()> {
                             let line_cursor_chars = text[line_start..safe_idx].chars().count();
 
                             let all_chars: Vec<char> = line_text.chars().collect();
-                            if all_chars.len() > MAX_INPUT_CHARS {
+                            let (new_chars, new_cursor) = if all_chars.len() > MAX_INPUT_CHARS {
                                 let half = MAX_INPUT_CHARS / 2;
                                 let win_start = line_cursor_chars
                                     .saturating_sub(half)
                                     .min(all_chars.len() - MAX_INPUT_CHARS);
-                                runtime.input_chars =
-                                    all_chars[win_start..win_start + MAX_INPUT_CHARS].to_vec();
-                                runtime.cursor_pos =
-                                    line_cursor_chars.saturating_sub(win_start).min(runtime.input_chars.len());
+                                (
+                                    all_chars[win_start..win_start + MAX_INPUT_CHARS].to_vec(),
+                                    line_cursor_chars.saturating_sub(win_start).min(MAX_INPUT_CHARS),
+                                )
                             } else {
-                                runtime.input_chars = all_chars;
-                                runtime.cursor_pos = line_cursor_chars.min(runtime.input_chars.len());
+                                let cur = line_cursor_chars.min(all_chars.len());
+                                (all_chars, cur)
+                            };
+                            let changed = new_chars != runtime.input_chars || new_cursor != runtime.cursor_pos;
+                            runtime.input_chars = new_chars;
+                            runtime.cursor_pos = new_cursor;
+
+                            if has_selection {
+                                runtime.next_word_mode = false;
+                                runtime.last_applied_word = None;
+                                runtime.suggestions_context_key = None;
+                                if runtime.suggestions_active
+                                    && !runtime.emoji_strip_active
+                                    && !runtime.clipboard_panel_active
+                                {
+                                    let _ = runtime.dismiss_suggestions();
+                                }
+                                continue;
                             }
-                            if !line_text.trim().is_empty() {
+
+                            if changed && !line_text.trim().is_empty() {
                                 runtime.suggestions_manually_dismissed = false;
                             }
-                            if runtime.is_text_input_allowed()
-                                && (!runtime.suggestions_manually_dismissed || !line_text.trim().is_empty())
+                            if runtime.next_word_mode {
+                                let still_after_applied =
+                                    runtime.last_applied_word.as_deref().is_some_and(|word| {
+                                        let word_chars_count = word.chars().count();
+                                        let b_chars = &runtime.input_chars[..runtime.cursor_pos];
+                                        let check_boundary_end = |slice: &[char]| -> bool {
+                                            slice.len() >= word_chars_count
+                                                && slice[slice.len() - word_chars_count..]
+                                                    .iter()
+                                                    .zip(word.chars())
+                                                    .all(|(a, b)| *a == b)
+                                                && (slice.len() == word_chars_count
+                                                    || !predict::is_word_char(
+                                                        slice[slice.len() - word_chars_count - 1],
+                                                    ))
+                                        };
+                                        check_boundary_end(b_chars)
+                                            || (b_chars.last() == Some(&' ')
+                                                && check_boundary_end(&b_chars[..b_chars.len() - 1]))
+                                    });
+                                if !still_after_applied {
+                                    runtime.next_word_mode = false;
+                                    runtime.last_applied_word = None;
+                                }
+                            }
+                            if changed
+                                && runtime.is_text_input_allowed()
+                                && !runtime.suggestions_manually_dismissed
                             {
                                 runtime.refresh_suggestions_from_context()?;
                             }
@@ -4957,6 +5266,64 @@ fn is_function_modifier(key: u32) -> bool {
         || key == Key::RightMeta as u32
         || key == Key::LeftShift as u32
         || key == Key::RightShift as u32
+}
+
+fn build_custom_items(custom_keys: &[CustomKey]) -> Vec<renderer::CustomItem> {
+    custom_keys
+        .iter()
+        .map(|key| {
+            let icon_name = key.icon.unwrap_or(key.label);
+            let svg = renderer::load_icon_svg(icon_name, 64, 44);
+            renderer::CustomItem {
+                label: key.label,
+                icon: key.icon,
+                svg,
+            }
+        })
+        .collect()
+}
+
+fn hash_mtime(hasher: &mut std::collections::hash_map::DefaultHasher, meta: &std::fs::Metadata) {
+    use std::hash::Hash;
+    meta.len().hash(hasher);
+    if let Ok(mod_time) = meta.modified()
+        && let Ok(dur) = mod_time.duration_since(std::time::UNIX_EPOCH)
+    {
+        dur.as_secs().hash(hasher);
+        dur.subsec_nanos().hash(hasher);
+    }
+}
+
+fn keys_and_icons_fingerprint() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let kp = keys::path();
+    kp.hash(&mut hasher);
+    if let Ok(meta) = std::fs::metadata(&kp) {
+        hash_mtime(&mut hasher, &meta);
+    }
+    let idir = keys::icons_dir();
+    idir.hash(&mut hasher);
+    if let Ok(entries) = std::fs::read_dir(&idir) {
+        let mut files: Vec<(String, std::fs::Metadata)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.to_string();
+                let low = name.to_ascii_lowercase();
+                if !low.ends_with(".svg") {
+                    return None;
+                }
+                let meta = e.metadata().ok()?;
+                Some((name, meta))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, meta) in files {
+            name.hash(&mut hasher);
+            hash_mtime(&mut hasher, &meta);
+        }
+    }
+    hasher.finish()
 }
 
 fn provides_fn(device: &InputDevice) -> bool {
@@ -5132,35 +5499,53 @@ fn compute_is_agy(win: &niri::ActiveWindow, app_id: &str, title: &str) -> bool {
     false
 }
 
-fn compute_window_flags(config: &Config, win: Option<&niri::ActiveWindow>) -> (bool, bool, bool) {
-    let Some(win) = win else {
-        return (false, false, false);
-    };
-    let app_id = win.app_id.as_deref().unwrap_or("").to_lowercase();
-    let title = win.title.to_lowercase();
-    let is_agy = compute_is_agy(win, &app_id, &title);
-
-    if !config.predictive_typing && !config.clipboard_history {
-        return (is_agy, false, false);
-    }
-
-    let allowed = if is_agy {
-        true
-    } else if app_id.contains("alacritty")
+fn is_terminal_app_id(app_id: &str) -> bool {
+    app_id.contains("alacritty")
         || app_id.contains("kitty")
         || app_id.contains("foot")
         || app_id.contains("wezterm")
         || app_id.contains("terminal")
         || app_id.contains("konsole")
+        || app_id.contains("console")
+        || app_id == "kgx"
+        || app_id.ends_with(".kgx")
+        || app_id.contains("ptyxis")
         || app_id.contains("xterm")
         || app_id.contains("urxvt")
         || app_id.contains("rxvt")
-        || app_id.contains("st")
+        || app_id == "st"
+        || app_id == "st-256color"
+        || app_id.starts_with("st.")
         || app_id.contains("terminology")
         || app_id.contains("tilix")
         || app_id.contains("terminator")
         || app_id.contains("ghostty")
-    {
+        || app_id == "rio"
+        || app_id.ends_with(".rio")
+        || app_id.contains("contour")
+        || app_id.contains("sakura")
+        || app_id.contains("guake")
+        || app_id.contains("tilda")
+        || app_id.contains("yakuake")
+        || app_id.contains("blackbox")
+}
+
+fn compute_window_flags(config: &Config, win: Option<&niri::ActiveWindow>) -> (bool, bool, bool, bool) {
+    let Some(win) = win else {
+        return (false, false, false, false);
+    };
+    let app_id = win.app_id.as_deref().unwrap_or("").to_lowercase();
+    let title = win.title.to_lowercase();
+    let is_agy = compute_is_agy(win, &app_id, &title);
+    let is_terminal = is_terminal_app_id(&app_id);
+
+    if !config.predictive_typing && !config.clipboard_history {
+        return (is_agy, false, false, is_terminal);
+    }
+
+    let allowed = if is_agy {
+        true
+    } else if is_terminal {
         false
     } else {
         const TUI_TOOLS: &[&str] = &[
@@ -5177,7 +5562,7 @@ fn compute_window_flags(config: &Config, win: Option<&niri::ActiveWindow>) -> (b
     };
 
     if !allowed {
-        return (is_agy, false, false);
+        return (is_agy, false, false, is_terminal);
     }
 
     let direct_target = app_id.contains("telegram")
@@ -5189,9 +5574,7 @@ fn compute_window_flags(config: &Config, win: Option<&niri::ActiveWindow>) -> (b
         || app_id.contains("viber")
         || app_id.contains("skype")
         || app_id.contains("whatsapp")
-        || app_id.contains("thunderbird")
         || app_id.contains("obsidian")
-        || app_id.contains("notes")
         || app_id.contains("gedit")
         || app_id.contains("kate")
         || app_id.contains("kwrite")
@@ -5199,17 +5582,62 @@ fn compute_window_flags(config: &Config, win: Option<&niri::ActiveWindow>) -> (b
         || app_id.contains("libreoffice")
         || app_id.contains("soffice")
         || app_id.contains("writer")
-        || !(app_id.contains("firefox")
-            || app_id.contains("chrome")
-            || app_id.contains("chromium")
-            || app_id.contains("brave")
-            || app_id.contains("zen")
-            || app_id.contains("epiphany")
-            || app_id.contains("edge")
-            || app_id.contains("vivaldi")
-            || app_id.contains("tor"));
+        || app_id == "code"
+        || app_id.starts_with("code-")
+        || app_id.contains("vscode")
+        || app_id.contains("vscodium")
+        || app_id == "zed"
+        || app_id.contains(".zed");
 
-    (is_agy, allowed, direct_target)
+    (is_agy, allowed, direct_target, is_terminal)
+}
+
+fn is_text_input_target_active_flags(
+    allowed: bool,
+    window_supports_text_input: bool,
+    text_input_focused: bool,
+    is_agy: bool,
+    direct_target: bool,
+) -> bool {
+    if !allowed {
+        return false;
+    }
+    if window_supports_text_input {
+        return text_input_focused || is_agy;
+    }
+    text_input_focused || is_agy || direct_target
+}
+
+/// Compute minimal `(backspaces, deletes, text_to_type)` to replace
+/// `chars[word_start..word_end]` with `target_word` when cursor is at `cursor_pos`.
+/// Preserves any exact leading prefix before cursor so ordinary completions send
+/// ZERO backspaces and can never accidentally erase a preceding word.
+fn compute_word_replacement(
+    chars: &[char],
+    cursor_pos: usize,
+    word_start: usize,
+    word_end: usize,
+    target_word: &str,
+) -> (usize, usize, String) {
+    let len = chars.len();
+    let cur = cursor_pos.min(len);
+    let start = word_start.min(cur);
+    let end = word_end.min(len).max(cur);
+
+    let typed_before = &chars[start..cur];
+    let target_chars: Vec<char> = target_word.chars().collect();
+    let mut common = 0usize;
+    while common < typed_before.len()
+        && common < target_chars.len()
+        && typed_before[common] == target_chars[common]
+    {
+        common += 1;
+    }
+
+    let backspaces = typed_before.len() - common;
+    let deletes = end - cur;
+    let text_to_type: String = target_chars[common..].iter().collect();
+    (backspaces, deletes, text_to_type)
 }
 
 #[cfg(test)]
@@ -5443,7 +5871,7 @@ mod tests {
     #[test]
     fn test_color_picker_button_and_wtype_emoji() {
         let candidates = vec!["способ".to_string()];
-        let layout = renderer::Layout::suggestions(2170, &candidates, "спос", true, &[], false);
+        let layout = renderer::Layout::suggestions(2170, &candidates, "спос", true, renderer::QuickAction::None);
         let has_palette = layout.buttons.iter().any(|b| b.action == renderer::Action::OpenColorPicker);
         assert!(has_palette, "Palette button must exist in suggestions strip");
 
@@ -5537,25 +5965,113 @@ mod tests {
             app_id: Some("org.telegram.desktop".into()),
             pid: None,
         };
-        let (_, allowed, direct) = compute_window_flags(&cfg, Some(&telegram));
+        let (_, allowed, direct, is_term) = compute_window_flags(&cfg, Some(&telegram));
         assert!(allowed);
         assert!(direct);
+        assert!(!is_term);
 
-        let term = niri::ActiveWindow {
-            title: "bash".into(),
-            app_id: Some("Alacritty".into()),
+        for term_app_id in [
+            "Alacritty",
+            "kitty",
+            "foot",
+            "com.mitchellh.ghostty",
+            "org.gnome.Console",
+            "org.kde.konsole",
+        ] {
+            let term = niri::ActiveWindow {
+                title: "bash".into(),
+                app_id: Some(term_app_id.into()),
+                pid: None,
+            };
+            let (_, allowed_term, _, is_term) = compute_window_flags(&cfg, Some(&term));
+            assert!(!allowed_term, "{term_app_id} should keep predictive typing disabled");
+            assert!(is_term, "{term_app_id} must be recognized as a terminal");
+        }
+
+        let steam = niri::ActiveWindow {
+            title: "Steam".into(),
+            app_id: Some("steam".into()),
             pid: None,
         };
-        let (_, allowed_term, _) = compute_window_flags(&cfg, Some(&term));
-        assert!(!allowed_term);
+        let (_, _, _, is_term_steam) = compute_window_flags(&cfg, Some(&steam));
+        assert!(!is_term_steam, "steam must not trigger substring 'st' terminal match");
 
         let tui = niri::ActiveWindow {
             title: "nvim src/main.rs".into(),
             app_id: Some("firefox".into()),
             pid: None,
         };
-        let (_, allowed_tui, _) = compute_window_flags(&cfg, Some(&tui));
+        let (_, allowed_tui, _, is_term_tui) = compute_window_flags(&cfg, Some(&tui));
         assert!(!allowed_tui);
+        assert!(!is_term_tui);
+
+        for non_input_app_id in [
+            "org.gnome.Nautilus",
+            "org.kde.dolphin",
+            "org.t2touchbarultra.gtk",
+            "spotify",
+            "org.gnome.Loupe",
+            "org.gnome.Evince",
+            "firefox",
+            "steam",
+        ] {
+            let win = niri::ActiveWindow {
+                title: non_input_app_id.into(),
+                app_id: Some(non_input_app_id.into()),
+                pid: None,
+            };
+            let (_, allowed_app, direct_app, is_term_app) = compute_window_flags(&cfg, Some(&win));
+            assert!(allowed_app);
+            assert!(!direct_app, "{non_input_app_id} must not be marked direct_target without focused input");
+            assert!(!is_term_app, "{non_input_app_id} must not be marked as a terminal");
+        }
+
+        assert!(clipboard_paste_wtype_args(true).contains(&"shift"));
+        assert!(!clipboard_paste_wtype_args(false).contains(&"shift"));
+    }
+
+    #[test]
+    fn test_text_input_target_active_respects_wayland_ime() {
+        // When the window supports Wayland text-input protocol (Activated/Deactivated seen),
+        // Deactivated hides the button even for direct_target apps like Telegram.
+        assert!(is_text_input_target_active_flags(true, true, true, false, true));
+        assert!(!is_text_input_target_active_flags(true, true, false, false, true));
+
+        // When window has not advertised Wayland text-input yet, direct_target works as XWayland fallback.
+        assert!(is_text_input_target_active_flags(true, false, false, false, true));
+        assert!(!is_text_input_target_active_flags(true, false, false, false, false));
+
+        // Agy/Antigravity stays enabled, disallowed windows always stay disabled.
+        assert!(is_text_input_target_active_flags(true, true, false, true, false));
+        assert!(!is_text_input_target_active_flags(false, true, true, false, true));
+    }
+
+    #[test]
+    fn test_compute_word_replacement_minimal_diff() {
+        // Pure suffix completion -> 0 backspaces, 0 deletes, only remaining suffix.
+        let line: Vec<char> = "привет спос".chars().collect();
+        let (bs, del, txt) = compute_word_replacement(&line, 11, 7, 11, "способ");
+        assert_eq!((bs, del, txt), (0, 0, "об".to_string()));
+
+        // Typo fix -> only mistyped tail replaced, common prefix preserved.
+        let typo: Vec<char> = "привет споз".chars().collect();
+        let (bs, del, txt) = compute_word_replacement(&typo, 11, 7, 11, "способ");
+        assert_eq!((bs, del, txt), (1, 0, "соб".to_string()));
+
+        // Case change -> exact word length replaced, preceding word untouched.
+        let lower: Vec<char> = "мир прив".chars().collect();
+        let (bs, del, txt) = compute_word_replacement(&lower, 8, 4, 8, "Привет");
+        assert_eq!((bs, del, txt), (4, 0, "Привет".to_string()));
+
+        // Exact match -> zero edits.
+        let exact: Vec<char> = "способ".chars().collect();
+        let (bs, del, txt) = compute_word_replacement(&exact, 6, 0, 6, "способ");
+        assert_eq!((bs, del, txt), (0, 0, String::new()));
+
+        // Mid-word cursor -> backspaces mistyped tail before cursor and deletes remainder after cursor.
+        let mid: Vec<char> = "спозхх".chars().collect();
+        let (bs, del, txt) = compute_word_replacement(&mid, 4, 0, 6, "способ");
+        assert_eq!((bs, del, txt), (1, 2, "соб".to_string()));
     }
 
     #[test]

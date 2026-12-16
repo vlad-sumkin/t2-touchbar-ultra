@@ -2,6 +2,7 @@
 //! GTK4 + Libadwaita configuration suite for T2 Touchbar Ultra.
 
 mod i18n;
+mod icon_studio_ui;
 
 use std::{
     cell::RefCell,
@@ -394,12 +395,114 @@ fn add_theme_color_row(
     group.add(&row);
 }
 
-fn build_keys_list(
-    container: &gtk::Box,
-    specs: &Rc<RefCell<Vec<KeySpec>>>,
-    i18n: &I18n,
-    dirty: &DirtyState,
+#[derive(Clone)]
+struct KeysUiCtx {
+    container: gtk::Box,
+    preview_strip: gtk::Box,
+    specs: Rc<RefCell<Vec<KeySpec>>>,
+    i18n: I18n,
+    dirty: DirtyState,
+    toast_overlay: adw::ToastOverlay,
+    win_ref: Rc<RefCell<Option<gtk::Window>>>,
+}
+
+fn update_icon_thumb(
+    thumb: &gtk::Picture,
+    fallback: &gtk::Image,
+    icon: Option<&str>,
+    label: &str,
 ) {
+    if let Some(tex) = icon_studio_ui::load_icon_preview_texture(icon, label, 28) {
+        thumb.set_paintable(Some(&tex));
+        thumb.set_visible(true);
+        fallback.set_visible(false);
+    } else {
+        thumb.set_paintable(gdk::Paintable::NONE);
+        thumb.set_visible(false);
+        fallback.set_visible(true);
+    }
+}
+
+fn open_studio_for_button(ui: &KeysUiCtx, idx: usize) {
+    let cur = ui.specs.borrow().get(idx).cloned();
+    let Some(spec) = cur else { return };
+    let parent = ui.win_ref.borrow().clone();
+    let ui_apply = ui.clone();
+    icon_studio_ui::open_icon_studio(
+        parent.as_ref(),
+        &ui.i18n,
+        spec.icon.as_deref(),
+        Some(&spec.label),
+        Rc::new(move |file_name| {
+            let l = ui_apply.i18n.lang();
+            if let Some(target) = ui_apply.specs.borrow_mut().get_mut(idx) {
+                target.icon = Some(file_name.clone());
+            }
+            ui_apply.dirty.mark_dirty();
+            refresh_keys_ui(&ui_apply);
+            ui_apply.toast_overlay.add_toast(adw::Toast::new(&format!(
+                "{}: {file_name}",
+                tr(l, "Иконка применена", "Icon applied")
+            )));
+        }),
+    );
+}
+
+fn refresh_keys_preview_strip(ui: &KeysUiCtx) {
+    while let Some(child) = ui.preview_strip.first_child() {
+        ui.preview_strip.remove(&child);
+    }
+    let l = ui.i18n.lang();
+    let specs = ui.specs.borrow();
+    if specs.is_empty() {
+        let empty = gtk::Label::builder()
+            .label(tr(
+                l,
+                "3-й слой пуст — добавьте кнопку или создайте иконку в Студии",
+                "Layer 3 is empty — add a button or create an icon in Icon Studio",
+            ))
+            .css_classes(["dim-label"])
+            .hexpand(true)
+            .build();
+        ui.preview_strip.append(&empty);
+        return;
+    }
+    for (idx, item) in specs.iter().enumerate() {
+        let btn = gtk::Button::builder()
+            .css_classes(["oled-key-pill"])
+            .valign(gtk::Align::Center)
+            .tooltip_text(format!(
+                "{} — {}",
+                item.label,
+                tr(l, "нажмите, чтобы выбрать иконку", "click to pick/create icon")
+            ))
+            .build();
+        if let Some(tex) =
+            icon_studio_ui::load_icon_preview_texture(item.icon.as_deref(), &item.label, 26)
+        {
+            let pic = gtk::Picture::for_paintable(&tex);
+            pic.set_size_request(26, 26);
+            btn.set_child(Some(&pic));
+        } else {
+            let lbl = gtk::Label::new(Some(&item.label));
+            btn.set_child(Some(&lbl));
+        }
+        let ui_click = ui.clone();
+        btn.connect_clicked(move |_| open_studio_for_button(&ui_click, idx));
+        ui.preview_strip.append(&btn);
+    }
+}
+
+fn refresh_keys_ui(ui: &KeysUiCtx) {
+    refresh_keys_preview_strip(ui);
+    build_keys_list(ui);
+}
+
+fn build_keys_list(ui: &KeysUiCtx) {
+    let container = &ui.container;
+    let specs = &ui.specs;
+    let i18n = &ui.i18n;
+    let dirty = &ui.dirty;
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
@@ -436,6 +539,50 @@ fn build_keys_list(
             .text(item.icon.as_deref().unwrap_or(""))
             .build();
 
+        let thumb_box = gtk::Box::builder()
+            .css_classes(["oled-preview-box"])
+            .valign(gtk::Align::Center)
+            .width_request(34)
+            .height_request(34)
+            .build();
+        let thumb_pic = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::Contain)
+            .build();
+        thumb_pic.set_size_request(28, 28);
+        let thumb_fallback = gtk::Image::builder()
+            .icon_name("insert-image-symbolic")
+            .pixel_size(18)
+            .css_classes(["dim-label"])
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::Center)
+            .hexpand(true)
+            .build();
+        thumb_box.append(&thumb_pic);
+        thumb_box.append(&thumb_fallback);
+        update_icon_thumb(
+            &thumb_pic,
+            &thumb_fallback,
+            item.icon.as_deref(),
+            &item.label,
+        );
+        icon_row.add_prefix(&thumb_box);
+
+        let studio_row_btn = gtk::Button::builder()
+            .icon_name("applications-graphics-symbolic")
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .tooltip_text(tr(
+                l,
+                "Создать или выбрать иконку в Студии",
+                "Create or pick SVG icon in Studio",
+            ))
+            .build();
+        studio_row_btn.connect_clicked({
+            let ui_click = ui.clone();
+            move |_| open_studio_for_button(&ui_click, idx)
+        });
+        icon_row.add_suffix(&studio_row_btn);
+
         let is_send = matches!(item.action, KeySpecAction::Send(_));
         let val_text = match &item.action {
             KeySpecAction::Run(cmd) | KeySpecAction::Send(cmd) => cmd.clone(),
@@ -461,24 +608,44 @@ fn build_keys_list(
             .build();
 
         label_row.connect_changed({
-            let specs = specs.clone();
-            let dirty = dirty.clone();
+            let ui_chg = ui.clone();
+            let thumb_pic = thumb_pic.clone();
+            let thumb_fallback = thumb_fallback.clone();
             move |e| {
-                if let Some(s) = specs.borrow_mut().get_mut(idx) {
-                    s.label = e.text().to_string();
-                    dirty.mark_dirty();
-                }
+                let text = e.text().to_string();
+                let icon_cur = {
+                    let mut guard = ui_chg.specs.borrow_mut();
+                    if let Some(s) = guard.get_mut(idx) {
+                        s.label = text.clone();
+                        ui_chg.dirty.mark_dirty();
+                        s.icon.clone()
+                    } else {
+                        return;
+                    }
+                };
+                update_icon_thumb(&thumb_pic, &thumb_fallback, icon_cur.as_deref(), &text);
+                refresh_keys_preview_strip(&ui_chg);
             }
         });
         icon_row.connect_changed({
-            let specs = specs.clone();
-            let dirty = dirty.clone();
+            let ui_chg = ui.clone();
+            let thumb_pic = thumb_pic.clone();
+            let thumb_fallback = thumb_fallback.clone();
             move |e| {
-                if let Some(s) = specs.borrow_mut().get_mut(idx) {
-                    let t = e.text().trim().to_string();
-                    s.icon = (!t.is_empty()).then_some(t);
-                    dirty.mark_dirty();
-                }
+                let t = e.text().trim().to_string();
+                let icon_opt = (!t.is_empty()).then_some(t);
+                let label_cur = {
+                    let mut guard = ui_chg.specs.borrow_mut();
+                    if let Some(s) = guard.get_mut(idx) {
+                        s.icon = icon_opt.clone();
+                        ui_chg.dirty.mark_dirty();
+                        s.label.clone()
+                    } else {
+                        return;
+                    }
+                };
+                update_icon_thumb(&thumb_pic, &thumb_fallback, icon_opt.as_deref(), &label_cur);
+                refresh_keys_preview_strip(&ui_chg);
             }
         });
         action_row.connect_changed({
@@ -524,51 +691,42 @@ fn build_keys_list(
         });
 
         up_btn.connect_clicked({
-            let specs = specs.clone();
-            let dirty = dirty.clone();
-            let container = container.clone();
-            let i18n = i18n.clone();
+            let ui_act = ui.clone();
             move |_| {
                 {
-                    let mut list = specs.borrow_mut();
+                    let mut list = ui_act.specs.borrow_mut();
                     if idx > 0 && idx < list.len() {
                         list.swap(idx, idx - 1);
                     }
                 }
-                dirty.mark_dirty();
-                build_keys_list(&container, &specs, &i18n, &dirty);
+                ui_act.dirty.mark_dirty();
+                refresh_keys_ui(&ui_act);
             }
         });
         down_btn.connect_clicked({
-            let specs = specs.clone();
-            let dirty = dirty.clone();
-            let container = container.clone();
-            let i18n = i18n.clone();
+            let ui_act = ui.clone();
             move |_| {
                 {
-                    let mut list = specs.borrow_mut();
+                    let mut list = ui_act.specs.borrow_mut();
                     if idx + 1 < list.len() {
                         list.swap(idx, idx + 1);
                     }
                 }
-                dirty.mark_dirty();
-                build_keys_list(&container, &specs, &i18n, &dirty);
+                ui_act.dirty.mark_dirty();
+                refresh_keys_ui(&ui_act);
             }
         });
         del_btn.connect_clicked({
-            let specs = specs.clone();
-            let dirty = dirty.clone();
-            let container = container.clone();
-            let i18n = i18n.clone();
+            let ui_act = ui.clone();
             move |_| {
                 {
-                    let mut list = specs.borrow_mut();
+                    let mut list = ui_act.specs.borrow_mut();
                     if idx < list.len() {
                         list.remove(idx);
                     }
                 }
-                dirty.mark_dirty();
-                build_keys_list(&container, &specs, &i18n, &dirty);
+                ui_act.dirty.mark_dirty();
+                refresh_keys_ui(&ui_act);
             }
         });
 
@@ -589,6 +747,7 @@ fn build_ui(app: &adw::Application) {
 }
 
 fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Option<String>) {
+    icon_studio_ui::install_oled_css();
     let i18n = I18n::new(initial_lang);
 
     let (loaded_cfg, cfg_err) = match Config::load() {
@@ -1624,10 +1783,10 @@ fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Opti
     ));
     grp_smart.add(&make_switch_row(
         &i18n,
-        "История буфера обмена в пустых полях",
-        "Clipboard History Strip",
-        "Показывать последние записи буфера обмена при фокусе на пустое поле",
-        "Display recent clipboard entries when focusing an empty text field",
+        "Кнопка истории буфера обмена",
+        "Clipboard History Button",
+        "Показывать кнопку буфера обмена в строке ввода и открывать историю по нажатию",
+        "Show clipboard button in text inputs and open history on tap",
         cfg.borrow().clipboard_history,
         {
             let cfg = cfg.clone();
@@ -1892,7 +2051,7 @@ fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Opti
 
     let keys_toolbar = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
-        .spacing(12)
+        .spacing(8)
         .build();
     let keys_desc = gtk::Label::builder()
         .xalign(0.0)
@@ -1900,19 +2059,46 @@ fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Opti
         .hexpand(true)
         .css_classes(["dim-label"])
         .build();
+    let studio_open_btn = gtk::Button::builder()
+        .valign(gtk::Align::Center)
+        .build();
     let add_key_btn = gtk::Button::builder()
         .css_classes(["suggested-action"])
         .valign(gtk::Align::Center)
         .build();
     keys_toolbar.append(&keys_desc);
+    keys_toolbar.append(&studio_open_btn);
     keys_toolbar.append(&add_key_btn);
     keys_outer.append(&keys_toolbar);
+
+    let keys_preview_strip = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(8)
+        .css_classes(["oled-strip"])
+        .build();
+    let keys_preview_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .child(&keys_preview_strip)
+        .build();
+    keys_outer.append(&keys_preview_scroll);
 
     let keys_list = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(14)
         .build();
     keys_outer.append(&keys_list);
+
+    let win_ref: Rc<RefCell<Option<gtk::Window>>> = Rc::new(RefCell::new(None));
+    let keys_ui = KeysUiCtx {
+        container: keys_list.clone(),
+        preview_strip: keys_preview_strip.clone(),
+        specs: key_specs.clone(),
+        i18n: i18n.clone(),
+        dirty: dirty.clone(),
+        toast_overlay: toast_overlay.clone(),
+        win_ref: win_ref.clone(),
+    };
 
     let clamp_keys = adw::Clamp::builder()
         .maximum_size(640)
@@ -1927,34 +2113,51 @@ fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Opti
 
     i18n.bind({
         let keys_desc = keys_desc.clone();
+        let studio_open_btn = studio_open_btn.clone();
         let add_key_btn = add_key_btn.clone();
-        let keys_list = keys_list.clone();
-        let key_specs = key_specs.clone();
-        let i18n_clone = i18n.clone();
-        let dirty = dirty.clone();
+        let keys_ui = keys_ui.clone();
         move |l| {
             keys_desc.set_label(tr(
                 l,
                 "Пользовательские кнопки на третьем слое Touch Bar (веб-приложения, скрипты, хоткеи).",
                 "Custom keys for the third Touch Bar layer (web apps, shell commands, keystrokes).",
             ));
+            studio_open_btn.set_label(tr(l, "Студия иконок", "Icon Studio"));
             add_key_btn.set_label(tr(l, "+ Добавить кнопку", "+ Add Button"));
-            build_keys_list(&keys_list, &key_specs, &i18n_clone, &dirty);
+            refresh_keys_ui(&keys_ui);
+        }
+    });
+    studio_open_btn.connect_clicked({
+        let keys_ui = keys_ui.clone();
+        move |_| {
+            let parent = keys_ui.win_ref.borrow().clone();
+            let ui_after = keys_ui.clone();
+            icon_studio_ui::open_icon_studio(
+                parent.as_ref(),
+                &keys_ui.i18n,
+                None,
+                None,
+                Rc::new(move |file_name| {
+                    let l = ui_after.i18n.lang();
+                    refresh_keys_ui(&ui_after);
+                    ui_after.toast_overlay.add_toast(adw::Toast::new(&format!(
+                        "{}: {file_name}",
+                        tr(l, "Иконка сохранена", "Icon saved")
+                    )));
+                }),
+            );
         }
     });
     add_key_btn.connect_clicked({
-        let key_specs = key_specs.clone();
-        let keys_list = keys_list.clone();
-        let i18n = i18n.clone();
-        let dirty = dirty.clone();
+        let keys_ui = keys_ui.clone();
         move |_| {
-            key_specs.borrow_mut().push(KeySpec {
+            keys_ui.specs.borrow_mut().push(KeySpec {
                 label: "App".into(),
                 icon: None,
                 action: KeySpecAction::Run("xdg-open https://example.com".into()),
             });
-            dirty.mark_dirty();
-            build_keys_list(&keys_list, &key_specs, &i18n, &dirty);
+            keys_ui.dirty.mark_dirty();
+            refresh_keys_ui(&keys_ui);
         }
     });
 
@@ -2066,6 +2269,7 @@ fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Opti
         .default_height(780)
         .content(&toast_overlay)
         .build();
+    *win_ref.borrow_mut() = Some(win.clone().upcast::<gtk::Window>());
 
     btn_reset_defaults.connect_clicked({
         let app = app.clone();
@@ -2163,8 +2367,10 @@ fn build_ui_with(app: &adw::Application, initial_lang: Lang, initial_toast: Opti
     win.add_controller(sc);
     win.connect_destroy({
         let status_closed = status_closed.clone();
+        let win_ref = win_ref.clone();
         move |_| {
             status_closed.set(true);
+            *win_ref.borrow_mut() = None;
         }
     });
 

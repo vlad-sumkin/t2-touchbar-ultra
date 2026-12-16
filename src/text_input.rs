@@ -18,7 +18,7 @@ use anyhow::Result;
 pub enum TextInputEvent {
     Activated,
     Deactivated,
-    SurroundingText { text: String, cursor: usize },
+    SurroundingText { text: String, cursor: usize, anchor: usize },
 }
 
 pub struct TextInputWatcher {
@@ -175,6 +175,7 @@ fn run_session(
 
     let mut current_text: Option<String> = None;
     let mut current_cursor: usize = 0;
+    let mut current_anchor: usize = 0;
     let mut stream_buf = Vec::new();
 
     while running.load(Ordering::Relaxed) {
@@ -201,6 +202,7 @@ fn run_session(
                                 // deactivate
                                 current_text = None;
                                 current_cursor = 0;
+                                current_anchor = 0;
                                 let _ = tx.send(TextInputEvent::Deactivated);
                                 let _ = wake_writer.write_all(&[1]);
                             }
@@ -218,8 +220,14 @@ fn run_session(
                                         let text = String::from_utf8_lossy(raw_bytes).to_string();
                                         let c_pos = pos + 12 + text_padded;
                                         let cursor_offset = u32::from_ne_bytes(stream_buf[c_pos..c_pos+4].try_into().unwrap()) as usize;
+                                        let anchor_offset = if 12usize.saturating_add(text_padded).saturating_add(8) <= size {
+                                            u32::from_ne_bytes(stream_buf[c_pos+4..c_pos+8].try_into().unwrap()) as usize
+                                        } else {
+                                            cursor_offset
+                                        };
                                         current_text = Some(text);
                                         current_cursor = cursor_offset;
+                                        current_anchor = anchor_offset;
                                     }
                                 }
                             }
@@ -229,6 +237,7 @@ fn run_session(
                                     let _ = tx.send(TextInputEvent::SurroundingText {
                                         text: text.clone(),
                                         cursor: current_cursor,
+                                        anchor: current_anchor,
                                     });
                                     let _ = wake_writer.write_all(&[1]);
                                 }

@@ -17,6 +17,14 @@ use tiny_skia::{
 
 use crate::{niri, policy::Mode, status};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum QuickAction {
+    #[default]
+    None,
+    Copy,
+    Clipboard,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Action {
     Key(Key),
@@ -25,6 +33,7 @@ pub enum Action {
     /// Index into predictive word suggestions.
     Suggestion(usize),
     CopySelected,
+    OpenClipboard,
     ColorPicker,
     ColorCopy,
     OpenColorPicker,
@@ -137,30 +146,29 @@ impl From<(&'static str, Option<&'static str>)> for CustomItem {
 }
 
 pub fn find_icon_svg(name: &str) -> Option<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(env_dir) = std::env::var_os("T2_TOUCHBAR_ULTRA_ICONS") {
-        dirs.push(PathBuf::from(env_dir));
+    let trimmed = name.trim();
+    let stem = trimmed
+        .strip_suffix(".svg")
+        .or_else(|| trimmed.strip_suffix(".SVG"))
+        .unwrap_or(trimmed);
+    if stem.is_empty() || stem.contains('/') || stem.contains('\\') || stem.contains("..") {
+        return None;
     }
-    if let Some(parent) = crate::keys::path().parent() {
-        dirs.push(parent.join("icons"));
-    }
-    dirs.push(PathBuf::from("./icons"));
-    dirs.push(PathBuf::from("/usr/share/t2-touchbar-ultra/icons"));
-    dirs.push(PathBuf::from("/etc/t2-touchbar-ultra/icons"));
 
-    for dir in dirs {
+    for dir in crate::keys::icon_search_dirs() {
         if !dir.is_dir() {
             continue;
         }
-        let exact = dir.join(format!("{name}.svg"));
+        let exact = dir.join(format!("{stem}.svg"));
         if exact.is_file() {
             return Some(exact);
         }
         if let Ok(entries) = fs::read_dir(&dir) {
-            let target_lower = format!("{}.svg", name.to_lowercase());
+            let target_lower = format!("{}.svg", stem.to_lowercase());
             for entry in entries.flatten() {
                 if let Some(file_name) = entry.file_name().to_str()
                     && file_name.to_lowercase() == target_lower
+                    && entry.path().is_file()
                 {
                     return Some(entry.path());
                 }
@@ -194,8 +202,20 @@ const MAX_MARQUEE_CHARS: usize = 256;
 type SvgCache = Mutex<Option<HashMap<(String, u32, u32), Option<Arc<Pixmap>>>>>;
 static SVG_CACHE: SvgCache = Mutex::new(None);
 
+pub fn clear_svg_cache() {
+    let mut guard = SVG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(cache) = guard.as_mut() {
+        cache.clear();
+    }
+}
+
 pub fn load_icon_svg(name: &str, max_w: u32, max_h: u32) -> Option<Arc<Pixmap>> {
-    let key = (name.to_lowercase(), max_w, max_h);
+    let normalized = name
+        .trim()
+        .strip_suffix(".svg")
+        .or_else(|| name.trim().strip_suffix(".SVG"))
+        .unwrap_or(name.trim());
+    let key = (normalized.to_lowercase(), max_w, max_h);
     {
         let guard = SVG_CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cached) = guard.as_ref().and_then(|c| c.get(&key)) {
@@ -204,6 +224,10 @@ pub fn load_icon_svg(name: &str, max_w: u32, max_h: u32) -> Option<Arc<Pixmap>> 
     }
     let loaded = (|| {
         let path = find_icon_svg(name)?;
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > crate::icon_studio::MAX_SVG_BYTES as u64 {
+            return None;
+        }
         let data = fs::read(&path).ok()?;
         render_svg_to_pixmap(&data, max_w, max_h).map(Arc::new)
     })();
@@ -428,6 +452,7 @@ pub fn resolve_custom_icon(label: &str, configured_icon: Option<&str>) -> Option
         "temp" | "temperature" | "thermometer" => Some(Icon::Temperature),
         "window" | "app" => Some(Icon::Window),
         "copy" => Some(Icon::Copy),
+        "clipboard" | "paste" => Some(Icon::Clipboard),
         _ => None,
     }
 }
@@ -605,6 +630,7 @@ pub enum Icon {
     Search,
     Plug,
     Copy,
+    Clipboard,
     Battery(u32),
     BatteryCharging,
 }
@@ -820,13 +846,81 @@ impl Layout {
         Self { buttons }
     }
 
+    /// Clipboard history panel: up to 4 most recent paste buttons stretched from
+    /// the left edge (`KEY_GAP`) up to the right-side tool buttons (`[Copy]`,
+    /// `Palette`, `Emoji`), with no left close/Esc button.
+    pub fn clipboard_panel(
+        width: u16,
+        clipboard_items: &[String],
+        quick_action: QuickAction,
+    ) -> Self {
+        let mut buttons = Vec::new();
+        let btn_w = 54u16;
+        let right_limit = width.saturating_sub(KEY_GAP);
+        let emoji_left = right_limit.saturating_sub(btn_w);
+        let palette_right = emoji_left.saturating_sub(KEY_GAP);
+        let palette_left = palette_right.saturating_sub(btn_w);
+        let copy_right = palette_left.saturating_sub(KEY_GAP);
+        let copy_left = copy_right.saturating_sub(btn_w);
+        let show_copy = quick_action == QuickAction::Copy;
+        let tools_left = if show_copy { copy_left } else { palette_left };
+
+        if !clipboard_items.is_empty() {
+            let n = clipboard_items.len().min(4);
+            let start = KEY_GAP;
+            let clip_right_limit = tools_left.saturating_sub(KEY_GAP);
+            let avail_w = clip_right_limit.saturating_sub(start);
+            let total_gaps = KEY_GAP * (n as u16).saturating_sub(1);
+            let usable = avail_w.saturating_sub(total_gaps);
+            let cell_w = usable / (n as u16);
+            let mut extra = usable.saturating_sub(cell_w * (n as u16));
+
+            let mut cur = start;
+            for (i, clip_text) in clipboard_items.iter().take(n).enumerate() {
+                let w = cell_w + if extra > 0 { extra -= 1; 1 } else { 0 };
+                let right = (cur + w).min(clip_right_limit);
+                buttons.push(Button {
+                    left: cur,
+                    right,
+                    glyph: Glyph::Clipboard(clip_text.clone()),
+                    action: Action::Clipboard(i),
+                });
+                cur = right + KEY_GAP;
+            }
+        }
+
+        if show_copy {
+            buttons.push(Button {
+                left: copy_left,
+                right: copy_right,
+                glyph: Glyph::Icon(Icon::Copy),
+                action: Action::CopySelected,
+            });
+        }
+
+        buttons.push(Button {
+            left: palette_left,
+            right: palette_right,
+            glyph: Glyph::Icon(Icon::Palette),
+            action: Action::OpenColorPicker,
+        });
+
+        buttons.push(Button {
+            left: emoji_left,
+            right: right_limit,
+            glyph: Glyph::Icon(Icon::Emoji),
+            action: Action::ToggleEmojiStrip,
+        });
+
+        Self { buttons }
+    }
+
     pub fn suggestions(
         width: u16,
         candidates: &[String],
         typed_prefix: &str,
         physical_escape: bool,
-        clipboard_items: &[String],
-        has_selection: bool,
+        quick_action: QuickAction,
     ) -> Self {
         let mut buttons = Vec::new();
         let mut start = KEY_GAP;
@@ -859,29 +953,13 @@ impl Layout {
         let palette_left = palette_right.saturating_sub(btn_w);
         let copy_right = palette_left.saturating_sub(KEY_GAP);
         let copy_left = copy_right.saturating_sub(btn_w);
-        let tools_left = if has_selection { copy_left } else { palette_left };
+        let tools_left = if quick_action != QuickAction::None {
+            copy_left
+        } else {
+            palette_left
+        };
 
-        if candidates.is_empty() && typed_prefix.is_empty() && !clipboard_items.is_empty() {
-            let n = clipboard_items.len().min(4);
-            let avail_w = tools_left.saturating_sub(start + KEY_GAP);
-            let total_gaps = KEY_GAP * (n as u16 - 1);
-            let cell_w = avail_w.saturating_sub(total_gaps) / n as u16;
-
-            for (i, clip_text) in clipboard_items.iter().take(n).enumerate() {
-                let left = start + (i as u16) * (cell_w + KEY_GAP);
-                let right = if i == n - 1 {
-                    tools_left.saturating_sub(KEY_GAP)
-                } else {
-                    left + cell_w
-                };
-                buttons.push(Button {
-                    left,
-                    right,
-                    glyph: Glyph::Clipboard(clip_text.clone()),
-                    action: Action::Clipboard(i),
-                });
-            }
-        } else if !candidates.is_empty() {
+        if !candidates.is_empty() {
             let n = candidates.len().clamp(1, 5);
             let avail_w = tools_left.saturating_sub(start + KEY_GAP);
             let total_gaps = KEY_GAP * (n as u16 - 1);
@@ -910,13 +988,24 @@ impl Layout {
             }
         }
 
-        if has_selection {
-            buttons.push(Button {
-                left: copy_left,
-                right: copy_right,
-                glyph: Glyph::Icon(Icon::Copy),
-                action: Action::CopySelected,
-            });
+        match quick_action {
+            QuickAction::Copy => {
+                buttons.push(Button {
+                    left: copy_left,
+                    right: copy_right,
+                    glyph: Glyph::Icon(Icon::Copy),
+                    action: Action::CopySelected,
+                });
+            }
+            QuickAction::Clipboard => {
+                buttons.push(Button {
+                    left: copy_left,
+                    right: copy_right,
+                    glyph: Glyph::Icon(Icon::Clipboard),
+                    action: Action::OpenClipboard,
+                });
+            }
+            QuickAction::None => {}
         }
 
         buttons.push(Button {
@@ -1371,7 +1460,7 @@ struct IdleBaseKey {
     brightness: Option<u32>,
     sound_brt_idx: usize,
     keyboard_layout: Option<String>,
-    has_selection: bool,
+    quick_action: QuickAction,
     level: u32,
     shift: (i32, i32),
 }
@@ -1395,7 +1484,7 @@ impl IdleBaseKey {
         brightness: Option<u32>,
         sound_brt_idx: usize,
         keyboard_layout: Option<&str>,
-        has_selection: bool,
+        quick_action: QuickAction,
         level: u32,
         shift: (i32, i32),
     ) -> bool {
@@ -1412,7 +1501,7 @@ impl IdleBaseKey {
             && self.volume == volume
             && self.brightness == brightness
             && self.sound_brt_idx == sound_brt_idx
-            && self.has_selection == has_selection
+            && self.quick_action == quick_action
             && self.level == level
             && self.shift == shift
             && self.keyboard_layout.as_deref() == keyboard_layout
@@ -1428,6 +1517,7 @@ struct IdleBaseCache {
     left_limit: f32,
     right_limit: f32,
     status_copy_button: Option<(f32, f32)>,
+    status_clipboard_button: Option<(f32, f32)>,
     status_keyboard_button: Option<(f32, f32)>,
 }
 
@@ -1460,6 +1550,7 @@ pub struct Canvas {
     pub status_workspace_buttons: Vec<(u32, f32, f32)>,
     pub status_window_buttons: Vec<(u64, f32, f32)>,
     pub status_copy_button: Option<(f32, f32)>,
+    pub status_clipboard_button: Option<(f32, f32)>,
     pub status_keyboard_button: Option<(f32, f32)>,
     pub word_copy_button: Option<(f32, f32)>,
     pub workspace_windows: Vec<niri::NiriWindowItem>,
@@ -1530,6 +1621,7 @@ impl Canvas {
             status_workspace_buttons: Vec::new(),
             status_window_buttons: Vec::new(),
             status_copy_button: None,
+            status_clipboard_button: None,
             status_keyboard_button: None,
             word_copy_button: None,
             workspace_windows: Vec::new(),
@@ -1555,6 +1647,7 @@ impl Canvas {
         self.status_workspace_buttons.clear();
         self.status_window_buttons.clear();
         self.status_copy_button = None;
+        self.status_clipboard_button = None;
         self.status_keyboard_button = None;
         self.word_copy_button = None;
     }
@@ -1923,12 +2016,23 @@ impl Canvas {
             Glyph::Svg(pixmap) => {
                 let px = (cx - pixmap.width() as f32 / 2.0).round() as i32;
                 let py = (cy - pixmap.height() as f32 / 2.0).round() as i32;
-                let paint = tiny_skia::PixmapPaint {
-                    opacity: (self.level as f32) / 100.0,
-                    blend_mode: tiny_skia::BlendMode::SourceOver,
-                    quality: tiny_skia::FilterQuality::Bilinear,
-                };
-                self.pixmap.draw_pixmap(px, py, pixmap.as_ref().as_ref(), &paint, Transform::identity(), None);
+                if is_monochrome_white(pixmap) {
+                    draw_tinted_pixmap(&mut self.pixmap, pixmap, px, py, self.color);
+                } else {
+                    let paint = tiny_skia::PixmapPaint {
+                        opacity: (self.level as f32) / 100.0,
+                        blend_mode: tiny_skia::BlendMode::SourceOver,
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                    };
+                    self.pixmap.draw_pixmap(
+                        px,
+                        py,
+                        pixmap.as_ref().as_ref(),
+                        &paint,
+                        Transform::identity(),
+                        None,
+                    );
+                }
             }
             Glyph::ColorRibbon { hue } => {
                 self.draw_color_ribbon(left, right, *hue);
@@ -2748,7 +2852,7 @@ impl Canvas {
         cpu_percent: Option<u32>,
         cpu_temp: Option<u32>,
         keyboard_layout: Option<&str>,
-        has_selection: bool,
+        quick_action: QuickAction,
         shift: (f32, f32),
         now_ms: u64,
     ) -> (bool, Option<u64>) {
@@ -2814,7 +2918,7 @@ impl Canvas {
                 brightness,
                 sound_brt_idx,
                 keyboard_layout,
-                has_selection,
+                quick_action,
                 self.level,
                 shift_key,
             )
@@ -2824,6 +2928,7 @@ impl Canvas {
             let cached = self.idle_base_cache.as_ref().unwrap();
             self.pixmap.data_mut().copy_from_slice(cached.pixmap.data());
             self.status_copy_button = cached.status_copy_button;
+            self.status_clipboard_button = cached.status_clipboard_button;
             self.status_keyboard_button = cached.status_keyboard_button;
             (cached.left_limit, cached.right_limit)
         } else {
@@ -2845,7 +2950,7 @@ impl Canvas {
                 brightness,
                 sound_brt_idx,
                 keyboard_layout: keyboard_layout.map(str::to_string),
-                has_selection,
+                quick_action,
                 level: self.level,
                 shift: shift_key,
             };
@@ -3106,22 +3211,37 @@ impl Canvas {
                     (kbd_left - 6.0).max(0.0),
                     (kbd_right + 6.0).min(f32::from(self.width)),
                 ));
-                right_bound -= w + if has_selection { KEYBOARD_GAP } else { WIDGET_GAP };
+                right_bound -= w + if quick_action != QuickAction::None {
+                    KEYBOARD_GAP
+                } else {
+                    WIDGET_GAP
+                };
             }
 
-            // 3e. Copy Selected icon button before Keyboard Layout (hidden when nothing is selected)
+            // 3e. Copy Selected or Clipboard History icon button before Keyboard Layout
             let mut copy_rect: Option<(f32, f32)> = None;
-            if has_selection {
+            let mut clipboard_rect: Option<(f32, f32)> = None;
+            if quick_action != QuickAction::None {
                 let icon_box_w = 26.0 * icon_scale;
-                let copy_right = right_bound;
-                let copy_left = (copy_right - icon_box_w).max(0.0);
-                let copy_cx = copy_left + icon_box_w / 2.0;
-                let copy_col = widget_base.scale(self.level);
-                self.icon_sized(copy_cx, cy, Icon::Copy, BLACK, icon_scale, copy_col);
-                copy_rect = Some((
-                    (copy_left - 10.0).max(0.0),
-                    (copy_right + 10.0).min(f32::from(self.width)),
+                let action_right = right_bound;
+                let action_left = (action_right - icon_box_w).max(0.0);
+                let action_cx = action_left + icon_box_w / 2.0;
+                let action_col = widget_base.scale(self.level);
+                let icon = match quick_action {
+                    QuickAction::Copy => Icon::Copy,
+                    QuickAction::Clipboard => Icon::Clipboard,
+                    QuickAction::None => unreachable!(),
+                };
+                self.icon_sized(action_cx, cy, icon, BLACK, icon_scale, action_col);
+                let rect = Some((
+                    (action_left - 10.0).max(0.0),
+                    (action_right + 10.0).min(f32::from(self.width)),
                 ));
+                match quick_action {
+                    QuickAction::Copy => copy_rect = rect,
+                    QuickAction::Clipboard => clipboard_rect = rect,
+                    QuickAction::None => {}
+                }
                 right_bound -= icon_box_w + WIDGET_GAP;
             }
 
@@ -3168,6 +3288,7 @@ impl Canvas {
             };
             cache_pixmap.data_mut().copy_from_slice(self.pixmap.data());
             self.status_copy_button = copy_rect;
+            self.status_clipboard_button = clipboard_rect;
             self.status_keyboard_button = kbd_rect;
             self.idle_base_cache = Some(IdleBaseCache {
                 key,
@@ -3175,6 +3296,7 @@ impl Canvas {
                 left_limit,
                 right_limit,
                 status_copy_button: copy_rect,
+                status_clipboard_button: clipboard_rect,
                 status_keyboard_button: kbd_rect,
             });
 
@@ -4837,6 +4959,32 @@ fn icon_shapes(icon: Icon) -> Vec<Shape> {
                 shapes.push(Shape::Stroke(path));
             }
         }
+        Icon::Clipboard => {
+            if let Some(path) = build(&|path| {
+                let r = 2.0f32;
+                let k = r * (1.0 - 0.552_284_8);
+                // Top clip pill
+                path.push_path(&rounded_rect(-3.2, -8.2, 3.2, -4.8, 1.3));
+                // Clipboard body meeting the clip cleanly on both sides
+                path.move_to(3.2, -6.5);
+                path.line_to(4.6, -6.5);
+                path.cubic_to(6.6 - k, -6.5, 6.6, -6.5 + k, 6.6, -4.5);
+                path.line_to(6.6, 6.2);
+                path.cubic_to(6.6, 8.2 - k, 6.6 - k, 8.2, 4.6, 8.2);
+                path.line_to(-4.6, 8.2);
+                path.cubic_to(-6.6 + k, 8.2, -6.6, 8.2 - k, -6.6, 6.2);
+                path.line_to(-6.6, -4.5);
+                path.cubic_to(-6.6, -6.5 + k, -6.6 + k, -6.5, -4.6, -6.5);
+                path.line_to(-3.2, -6.5);
+                // Two horizontal content lines
+                path.move_to(-3.2, -0.2);
+                path.line_to(3.2, -0.2);
+                path.move_to(-3.2, 3.6);
+                path.line_to(1.6, 3.6);
+            }) {
+                shapes.push(Shape::Stroke(path));
+            }
+        }
         Icon::Battery(percent) => {
             if let Some(path) = build(&|path| {
                 path.push_path(&rounded_rect(-8.5, -5.0, 6.5, 5.0, 1.8));
@@ -5396,15 +5544,53 @@ mod tests {
             Some(12),
             Some(48),
             Some("RU"),
-            true,
+            QuickAction::Copy,
             (0.0, 0.0),
             1000,
         );
         assert!(canvas.pixels.iter().any(|&pixel| pixel != 0));
         assert!(canvas.status_copy_button.is_some());
+        assert_eq!(canvas.status_clipboard_button, None);
         assert!(canvas.status_keyboard_button.is_some());
         assert!(!needs_fast_anim, "Media playback should not force 60fps refresh; min_next_wake handles it at 250ms");
         assert_eq!(next_wake, Some(1250));
+
+        // Clipboard button occupies the same slot when Clipboard QuickAction is active
+        canvas.idle_status_bar(
+            Some((&layout, 0)),
+            false,
+            &clock,
+            Some(status::BatteryStatus {
+                percent: 42,
+                state: status::BatteryPowerState::Charging,
+                power_mw: None,
+            }),
+            Some((50, false)),
+            Some(80),
+            Some("YOASOBI – アイドル 🔥"),
+            Some(0.35),
+            true,
+            Some(&active_win),
+            None,
+            Some(45),
+            Some(12),
+            Some(48),
+            Some("RU"),
+            QuickAction::Clipboard,
+            (0.0, 0.0),
+            1000,
+        );
+        assert_eq!(canvas.status_copy_button, None);
+        let clip_rect = canvas
+            .status_clipboard_button
+            .expect("Clipboard rect must be recorded");
+        let kbd_rect = canvas
+            .status_keyboard_button
+            .expect("Keyboard rect must be recorded");
+        assert!(
+            clip_rect.1 + 15.0 <= kbd_rect.0,
+            "Clipboard button must keep healthy separation before keyboard layout widget"
+        );
     }
 
     #[test]
@@ -5434,7 +5620,7 @@ mod tests {
             Some(10),
             Some(45),
             Some("EN"),
-            true,
+            QuickAction::Copy,
             (0.0, 0.0),
             1000,
         );
@@ -5474,7 +5660,7 @@ mod tests {
             Some(10),
             Some(45),
             Some("EN"),
-            true,
+            QuickAction::Copy,
             (0.0, 0.0),
             1033,
         );
@@ -5506,12 +5692,13 @@ mod tests {
             Some(10),
             Some(52),
             Some("EN"),
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1500,
         );
         assert!(needs_scroll, "Long title must trigger scrolling");
         assert_eq!(canvas.status_copy_button, None);
+        assert_eq!(canvas.status_clipboard_button, None);
     }
 
     #[test]
@@ -5534,7 +5721,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1000,
         );
@@ -5576,7 +5763,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1000,
         );
@@ -5643,7 +5830,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1000,
         );
@@ -5683,7 +5870,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1000,
         );
@@ -5729,7 +5916,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1000,
         );
@@ -5992,13 +6179,18 @@ mod tests {
     #[test]
     fn test_suggestions_layout_without_preview_and_with_copy() {
         let candidates = vec!["геолокация".to_string(), "функция".to_string(), "программа".to_string()];
-        let layout_no_sel = Layout::suggestions(2170, &candidates, "гео", true, &[], false);
+        let layout_no_sel = Layout::suggestions(2170, &candidates, "гео", true, QuickAction::None);
         assert!(!layout_no_sel.buttons.is_empty());
         assert_eq!(layout_no_sel.buttons[0].action, Action::Key(Key::Esc));
         assert_eq!(layout_no_sel.buttons[1].action, Action::Suggestion(0));
         assert!(!layout_no_sel.buttons.iter().any(|b| b.action == Action::CopySelected));
+        assert!(!layout_no_sel.buttons.iter().any(|b| b.action == Action::OpenClipboard));
 
-        let layout = Layout::suggestions(2170, &candidates, "гео", true, &[], true);
+        let layout_clip = Layout::suggestions(2170, &candidates, "гео", true, QuickAction::Clipboard);
+        assert!(layout_clip.buttons.iter().any(|b| b.action == Action::OpenClipboard));
+        assert!(!layout_clip.buttons.iter().any(|b| b.action == Action::CopySelected));
+
+        let layout = Layout::suggestions(2170, &candidates, "гео", true, QuickAction::Copy);
         assert_eq!(layout.buttons[0].action, Action::Key(Key::Esc));
         assert_eq!(layout.buttons[1].action, Action::Suggestion(0));
 
@@ -6020,25 +6212,52 @@ mod tests {
     }
 
     #[test]
-    fn test_suggestions_layout_with_clipboard_when_empty() {
+    fn test_clipboard_panel_full_width_and_max_four() {
         let clip_items = vec![
             "https://docs.noctalia.dev".to_string(),
             "cargo build --release".to_string(),
             "first line\nsecond line".to_string(),
+            "fourth".to_string(),
+            "fifth".to_string(),
+            "sixth".to_string(),
         ];
-        let layout = Layout::suggestions(2170, &[], "", true, &clip_items, true);
-        assert!(!layout.buttons.is_empty());
-        assert!(layout.buttons.iter().any(|b| b.action == Action::CopySelected));
+        let layout = Layout::clipboard_panel(2170, &clip_items, QuickAction::None);
+        assert_eq!(layout.buttons.len(), 6);
+        for (i, b) in layout.buttons[..4].iter().enumerate() {
+            assert_eq!(b.action, Action::Clipboard(i));
+        }
+        assert_eq!(layout.buttons[4].action, Action::OpenColorPicker);
+        assert_eq!(layout.buttons[5].action, Action::ToggleEmojiStrip);
+        assert!(!layout.buttons.iter().any(|b| matches!(
+            b.action,
+            Action::Key(Key::Esc) | Action::CopySelected | Action::OpenClipboard
+        )));
+        assert_eq!(layout.buttons[0].left, KEY_GAP);
+        for i in 0..3 {
+            assert_eq!(layout.buttons[i + 1].left, layout.buttons[i].right + KEY_GAP);
+        }
+        assert_eq!(layout.buttons[3].right + KEY_GAP, layout.buttons[4].left);
+        assert_eq!(layout.buttons[5].right, 2170 - KEY_GAP);
 
-        let clip_buttons: Vec<_> = layout
-            .buttons
-            .iter()
-            .filter_map(|b| match b.action {
-                Action::Clipboard(idx) => Some(idx),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(clip_buttons, vec![0, 1, 2]);
+        let with_copy = Layout::clipboard_panel(2170, &clip_items, QuickAction::Copy);
+        assert_eq!(with_copy.buttons.len(), 7);
+        for (i, b) in with_copy.buttons[..4].iter().enumerate() {
+            assert_eq!(b.action, Action::Clipboard(i));
+        }
+        assert_eq!(with_copy.buttons[4].action, Action::CopySelected);
+        assert_eq!(with_copy.buttons[5].action, Action::OpenColorPicker);
+        assert_eq!(with_copy.buttons[6].action, Action::ToggleEmojiStrip);
+        assert_eq!(with_copy.buttons[0].left, KEY_GAP);
+        assert_eq!(with_copy.buttons[3].right + KEY_GAP, with_copy.buttons[4].left);
+        assert_eq!(with_copy.buttons[6].right, 2170 - KEY_GAP);
+
+        let single = Layout::clipboard_panel(2170, &["only".to_string()], QuickAction::None);
+        assert_eq!(single.buttons.len(), 3);
+        assert_eq!(single.buttons[0].action, Action::Clipboard(0));
+        assert_eq!(single.buttons[1].action, Action::OpenColorPicker);
+        assert_eq!(single.buttons[2].action, Action::ToggleEmojiStrip);
+        assert_eq!(single.buttons[0].left, KEY_GAP);
+        assert_eq!(single.buttons[0].right + KEY_GAP, single.buttons[1].left);
 
         let mut canvas = Canvas::new(2170, 60, 0x00dce6ff, None, None, None, None).unwrap();
         canvas.keys(&layout, None);
@@ -6274,7 +6493,7 @@ mod tests {
             None,
             None,
             None,
-            false,
+            QuickAction::None,
             (0.0, 0.0),
             1000,
         );
@@ -6287,5 +6506,116 @@ mod tests {
         assert_eq!(canvas.status_window_buttons.len(), 2);
         assert_eq!(canvas.status_window_buttons[0].0, 101);
         assert_eq!(canvas.status_window_buttons[1].0, 102);
+    }
+
+    #[test]
+    fn find_icon_svg_strips_extension_and_rejects_traversal() {
+        assert_eq!(find_icon_svg("screenshot"), find_icon_svg("screenshot.svg"));
+        assert_eq!(find_icon_svg("screenshot"), find_icon_svg("SCREENSHOT.SVG"));
+        assert!(find_icon_svg("../etc/passwd").is_none());
+        assert!(find_icon_svg("dir/icon").is_none());
+        assert!(find_icon_svg("").is_none());
+    }
+
+    #[test]
+    fn monochrome_white_svg_is_tinted_while_multicolor_is_preserved() {
+        let white_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><circle cx="12" cy="12" r="8"/></svg>"##;
+        let color_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#e53935"><circle cx="12" cy="12" r="8"/></svg>"##;
+        let white_pm = Arc::new(render_svg_to_pixmap(white_svg, 36, 36).unwrap());
+        let color_pm = Arc::new(render_svg_to_pixmap(color_svg, 36, 36).unwrap());
+
+        assert!(is_monochrome_white(&white_pm));
+        assert!(!is_monochrome_white(&color_pm));
+
+        let mut canvas = Canvas::new(400, 60, 0x0040c0ff, None, None, None, None).unwrap();
+        let layout = Layout {
+            buttons: vec![
+                Button {
+                    left: 10,
+                    right: 90,
+                    glyph: Glyph::Svg(white_pm),
+                    action: Action::Custom(0),
+                },
+                Button {
+                    left: 110,
+                    right: 190,
+                    glyph: Glyph::Svg(color_pm),
+                    action: Action::Custom(1),
+                },
+            ],
+        };
+        canvas.set_level(100);
+        canvas.keys(&layout, None);
+
+        let w_pixel = canvas.pixmap.pixel(50, 30).unwrap();
+        assert!(w_pixel.blue() > w_pixel.red(), "white monochrome SVG should adopt warm/cool blue key_color tint");
+
+        let c_pixel = canvas.pixmap.pixel(150, 30).unwrap();
+        assert!(c_pixel.red() > c_pixel.blue() * 2, "multicolor red SVG should preserve red channel");
+
+        clear_svg_cache();
+    }
+}
+
+fn is_monochrome_white(pixmap: &Pixmap) -> bool {
+    let mut saw_ink = false;
+    for p in pixmap.pixels() {
+        let a = u16::from(p.alpha());
+        if a <= 16 {
+            continue;
+        }
+        saw_ink = true;
+        let r = (u16::from(p.red()) * 255) / a;
+        let g = (u16::from(p.green()) * 255) / a;
+        let b = (u16::from(p.blue()) * 255) / a;
+        let min_c = r.min(g).min(b);
+        let max_c = r.max(g).max(b);
+        if min_c < 235 || max_c - min_c > 20 {
+            return false;
+        }
+    }
+    saw_ink
+}
+
+fn draw_tinted_pixmap(dst: &mut Pixmap, src: &Pixmap, dst_x: i32, dst_y: i32, tint: Rgb) {
+    let dw = dst.width() as i32;
+    let dh = dst.height() as i32;
+    let sw = src.width() as i32;
+    let sh = src.height() as i32;
+    let src_pixels = src.pixels();
+    let dst_pixels = dst.pixels_mut();
+    let cr = u32::from(tint.0);
+    let cg = u32::from(tint.1);
+    let cb = u32::from(tint.2);
+
+    for sy in 0..sh {
+        let ty = dst_y + sy;
+        if ty < 0 || ty >= dh {
+            continue;
+        }
+        let s_row = (sy as usize) * (sw as usize);
+        let d_row = (ty as usize) * (dw as usize);
+        for sx in 0..sw {
+            let tx = dst_x + sx;
+            if tx < 0 || tx >= dw {
+                continue;
+            }
+            let sa = u32::from(src_pixels[s_row + sx as usize].alpha());
+            if sa == 0 {
+                continue;
+            }
+            let d = dst_pixels[d_row + tx as usize];
+            let inv = 255 - sa;
+            let sr = (cr * sa + 127) / 255;
+            let sg = (cg * sa + 127) / 255;
+            let sb = (cb * sa + 127) / 255;
+            let or = (sr + (u32::from(d.red()) * inv + 127) / 255).min(255) as u8;
+            let og = (sg + (u32::from(d.green()) * inv + 127) / 255).min(255) as u8;
+            let ob = (sb + (u32::from(d.blue()) * inv + 127) / 255).min(255) as u8;
+            let oa = (sa + (u32::from(d.alpha()) * inv + 127) / 255).min(255) as u8;
+            if let Some(res) = tiny_skia::PremultipliedColorU8::from_rgba(or, og, ob, oa) {
+                dst_pixels[d_row + tx as usize] = res;
+            }
+        }
     }
 }

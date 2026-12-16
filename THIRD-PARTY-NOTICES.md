@@ -27,5 +27,8 @@ SOFTWARE.
 ## Mechanical Switch Acoustic Profiles
 The keyboard switch waveform parameters in `src/mechpad.rs` are ported from `asadm/mechpad` and adapted for Linux HID Report `0x53`.
 
+## Icon Studio Inspiration
+The Touch Bar SVG Icon Studio (`src/icon_studio.rs`, `settings-ui/src/icon_studio_ui.rs`) incorporates workflows and glyph/normalization ideas from `T2 DFR Creator` by mordu646 (`kaiT2en/KaiT2en-Fedora`, GPL-3.0-or-later).
+
 ## Trademarks
 Touch ID and Touch Bar are trademarks of Apple Inc. This project is not affiliated with Apple Inc.

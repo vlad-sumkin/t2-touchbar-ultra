@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const MAX_CLIPBOARD_ENTRIES: usize = 10;
+const MAX_CLIPBOARD_ENTRIES: usize = 4;
 const MAX_ITEM_CHARS: usize = 1000;
 const WATCH_RESTART_DELAY_MS: u64 = 1500;
 
@@ -194,6 +194,14 @@ impl ClipboardManager {
         guard.iter().cloned().collect()
     }
 
+    pub fn has_items(&self) -> bool {
+        !self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
     pub fn items(&self) -> Vec<String> {
         self.get_entries()
     }
@@ -243,6 +251,29 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0], "first item");
         assert_eq!(list[1], "second item");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_clipboard_max_four_entries() {
+        let dir = std::env::temp_dir().join(format!("test_clip_cap_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let file = dir.join("history.json");
+
+        let manager = ClipboardManager {
+            entries: Arc::new(Mutex::new(VecDeque::new())),
+            running: Arc::new(AtomicBool::new(false)),
+            state_file: file,
+        };
+
+        for i in 1..=6 {
+            manager.add_entry(&format!("item-{i}"));
+        }
+
+        let list = manager.get_entries();
+        assert_eq!(list.len(), 4);
+        assert_eq!(list, vec!["item-6", "item-5", "item-4", "item-3"]);
 
         let _ = fs::remove_dir_all(dir);
     }

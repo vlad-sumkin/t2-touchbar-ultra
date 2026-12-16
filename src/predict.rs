@@ -157,13 +157,26 @@ impl Predictor {
             if let Some(prev) = prev_word {
                 let prev_clean = prev.trim().to_lowercase();
                 if !prev_clean.is_empty() {
+                    let prev_word_norm = prev_clean
+                        .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+                        .to_string();
                     let key = CacheKey {
                         lang,
                         is_next_word: true,
                         query: prev_clean.clone(),
                     };
                     if let Some(cached) = self.cache.get(&key) {
-                        results.extend(cached.iter().take(MAX_CANDIDATES).cloned());
+                        results.extend(
+                            cached
+                                .iter()
+                                .filter(|w| {
+                                    let wl = w.trim().to_lowercase();
+                                    wl != prev_clean
+                                        && (prev_word_norm.is_empty() || wl != prev_word_norm)
+                                })
+                                .take(MAX_CANDIDATES)
+                                .cloned(),
+                        );
                     } else if self.in_flight.insert(key) {
                         let _ = self.worker_tx.send(WorkerRequest {
                             query: format!("{prev_clean} "),
@@ -358,9 +371,26 @@ fn worker_loop(
     }
 }
 
+fn matches_lang_script(word: &str, lang: &str) -> bool {
+    let mut has_alpha = false;
+    for c in word.chars() {
+        if c.is_alphabetic() {
+            has_alpha = true;
+            if lang == "ru" {
+                if !('\u{0400}'..='\u{04FF}').contains(&c) {
+                    return false;
+                }
+            } else if !c.is_ascii_alphabetic() {
+                return false;
+            }
+        }
+    }
+    has_alpha
+}
+
 fn fetch_online_completions(prefix: &str, lang: &str) -> Vec<String> {
     if lang == "ru" {
-        let mut words = fetch_yandex_completions(prefix);
+        let mut words = fetch_yandex_completions(prefix, lang);
         if words.is_empty() {
             words = fetch_google_completions(prefix, lang);
         }
@@ -368,13 +398,13 @@ fn fetch_online_completions(prefix: &str, lang: &str) -> Vec<String> {
     } else {
         let mut words = fetch_google_completions(prefix, lang);
         if words.is_empty() {
-            words = fetch_yandex_completions(prefix);
+            words = fetch_yandex_completions(prefix, lang);
         }
         words
     }
 }
 
-fn fetch_yandex_completions(prefix: &str) -> Vec<String> {
+fn fetch_yandex_completions(prefix: &str, lang: &str) -> Vec<String> {
     let url = format!(
         "https://suggest.yandex.ru/suggest-ya.cgi?part={}&v=4",
         url_encode(prefix)
@@ -397,7 +427,7 @@ fn fetch_yandex_completions(prefix: &str) -> Vec<String> {
         {
             let full = format!("{}{}", prefix_lower, cont.to_lowercase());
             let clean = full.trim_matches(|c: char| !c.is_alphabetic() && c != '-').to_string();
-            if clean.chars().count() >= 2 && !words.contains(&clean) {
+            if clean.chars().count() >= 2 && matches_lang_script(&clean, lang) && !words.contains(&clean) {
                 words.push(clean);
             }
         }
@@ -406,7 +436,7 @@ fn fetch_yandex_completions(prefix: &str) -> Vec<String> {
             for item in array.iter().filter_map(|v| v.as_str()) {
                 for part in item.split_whitespace() {
                     let clean = part.trim_matches(|c: char| !c.is_alphabetic() && c != '-').to_lowercase();
-                    if clean.chars().count() >= 2 {
+                    if clean.chars().count() >= 2 && matches_lang_script(&clean, lang) {
                         let c_sub: String = clean.chars().take(prefix_lower.chars().count()).collect();
                         let dist = damerau_levenshtein(&prefix_lower, &c_sub);
                         if clean.starts_with(&prefix_lower) || dist <= 2 {
@@ -447,7 +477,7 @@ fn fetch_google_completions(prefix: &str, lang: &str) -> Vec<String> {
         for item in array.iter().filter_map(|v| v.as_str()) {
             for part in item.split_whitespace() {
                 let clean = part.trim_matches(|c: char| !c.is_alphabetic() && c != '-').to_lowercase();
-                if clean.chars().count() >= 2 {
+                if clean.chars().count() >= 2 && matches_lang_script(&clean, lang) {
                     let c_sub: String = clean.chars().take(prefix_lower.chars().count()).collect();
                     let dist = damerau_levenshtein(&prefix_lower, &c_sub);
                     if clean.starts_with(&prefix_lower) || dist <= 2 {
@@ -465,9 +495,64 @@ fn fetch_google_completions(prefix: &str, lang: &str) -> Vec<String> {
     words
 }
 
+fn parse_next_word_suggestions(
+    prev_word: &str,
+    items: &[&str],
+    continue_field: Option<&str>,
+    lang: &str,
+) -> Vec<String> {
+    let prev_lower = prev_word.trim().to_lowercase();
+    if prev_lower.is_empty() {
+        return Vec::new();
+    }
+    let mut words = Vec::new();
+
+    if let Some(cont) = continue_field
+        && let Some(first_tok) = cont.split_whitespace().next()
+    {
+        let clean = first_tok
+            .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+            .to_lowercase();
+        if clean.chars().count() >= 2
+            && clean != prev_lower
+            && matches_lang_script(&clean, lang)
+            && !words.contains(&clean)
+        {
+            words.push(clean);
+            if words.len() >= MAX_CANDIDATES {
+                return words;
+            }
+        }
+    }
+
+    for item in items {
+        let item_lower = item.to_lowercase();
+        if let Some(after) = item_lower.strip_prefix(&prev_lower)
+            && after.starts_with(char::is_whitespace)
+            && let Some(first_tok) = after.split_whitespace().next()
+        {
+            let next_w = first_tok
+                .trim_matches(|c: char| !c.is_alphabetic() && c != '-')
+                .to_string();
+            if next_w.chars().count() >= 2
+                && next_w != prev_lower
+                && matches_lang_script(&next_w, lang)
+                && !words.contains(&next_w)
+            {
+                words.push(next_w);
+                if words.len() >= MAX_CANDIDATES {
+                    return words;
+                }
+            }
+        }
+    }
+
+    words
+}
+
 fn fetch_online_next_words(prev_word: &str, lang: &str) -> Vec<String> {
     if lang == "ru" {
-        let mut words = fetch_yandex_next_words(prev_word);
+        let mut words = fetch_yandex_next_words(prev_word, lang);
         if words.is_empty() {
             words = fetch_google_next_words(prev_word, lang);
         }
@@ -475,13 +560,13 @@ fn fetch_online_next_words(prev_word: &str, lang: &str) -> Vec<String> {
     } else {
         let mut words = fetch_google_next_words(prev_word, lang);
         if words.is_empty() {
-            words = fetch_yandex_next_words(prev_word);
+            words = fetch_yandex_next_words(prev_word, lang);
         }
         words
     }
 }
 
-fn fetch_yandex_next_words(prev_word: &str) -> Vec<String> {
+fn fetch_yandex_next_words(prev_word: &str, lang: &str) -> Vec<String> {
     let query = format!("{prev_word} ");
     let url = format!(
         "https://suggest.yandex.ru/suggest-ya.cgi?part={}&v=4",
@@ -492,42 +577,24 @@ fn fetch_yandex_next_words(prev_word: &str) -> Vec<String> {
         .output()
         .ok();
 
-    let mut words = Vec::new();
     if let Some(out) = output
         && out.status.success()
         && let Ok(json_str) = String::from_utf8(out.stdout)
         && let Ok(data) = serde_json::from_str::<serde_json::Value>(&json_str)
     {
-        let prev_lower = prev_word.to_lowercase();
-        if let Some(obj) = data.get(2).and_then(|v| v.as_object())
-            && let Some(cont) = obj.get("continue").and_then(|v| v.as_str())
-        {
-            let clean = cont.trim_matches(|c: char| !c.is_alphabetic() && c != '-').to_lowercase();
-            if clean.chars().count() >= 2 && !words.contains(&clean) {
-                words.push(clean);
-            }
-        }
-
-        if let Some(array) = data.get(1).and_then(|v| v.as_array()) {
-            for item in array.iter().filter_map(|v| v.as_str()) {
-                let item_lower = item.to_lowercase();
-                if item_lower.starts_with(&prev_lower) {
-                    let rest = item_lower[prev_lower.len()..].trim();
-                    let parts: Vec<&str> = rest.split_whitespace().collect();
-                    if !parts.is_empty() {
-                        let next_w = parts[0].trim_matches(|c: char| !c.is_alphabetic() && c != '-').to_string();
-                        if next_w.chars().count() >= 2 && !words.contains(&next_w) {
-                            words.push(next_w);
-                            if words.len() >= MAX_CANDIDATES {
-                                return words;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let continue_field = data
+            .get(2)
+            .and_then(|v| v.as_object())
+            .and_then(|obj| obj.get("continue"))
+            .and_then(|v| v.as_str());
+        let items: Vec<&str> = data
+            .get(1)
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        return parse_next_word_suggestions(prev_word, &items, continue_field, lang);
     }
-    words
+    Vec::new()
 }
 
 fn fetch_google_next_words(prev_word: &str, lang: &str) -> Vec<String> {
@@ -542,32 +609,16 @@ fn fetch_google_next_words(prev_word: &str, lang: &str) -> Vec<String> {
         .output()
         .ok();
 
-    let mut words = Vec::new();
     if let Some(out) = output
         && out.status.success()
         && let Ok(json_str) = String::from_utf8(out.stdout)
         && let Ok(data) = serde_json::from_str::<serde_json::Value>(&json_str)
         && let Some(array) = data.get(1).and_then(|v| v.as_array())
     {
-        let prev_lower = prev_word.to_lowercase();
-        for item in array.iter().filter_map(|v| v.as_str()) {
-            let item_lower = item.to_lowercase();
-            if item_lower.starts_with(&prev_lower) {
-                let rest = item_lower[prev_lower.len()..].trim();
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if !parts.is_empty() {
-                    let next_w = parts[0].trim_matches(|c: char| !c.is_alphabetic() && c != '-').to_string();
-                    if next_w.chars().count() >= 2 && !words.contains(&next_w) {
-                        words.push(next_w);
-                        if words.len() >= MAX_CANDIDATES {
-                            return words;
-                        }
-                    }
-                }
-            }
-        }
+        let items: Vec<&str> = array.iter().filter_map(|v| v.as_str()).collect();
+        return parse_next_word_suggestions(prev_word, &items, None, lang);
     }
-    words
+    Vec::new()
 }
 
 fn url_encode(s: &str) -> String {
@@ -790,13 +841,6 @@ pub fn extract_context_at_cursor(chars: &[char], cursor_pos: usize) -> WordConte
             end += 1;
         }
         (start, end, true)
-    } else if cursor_pos < chars.len() && is_word_char(chars[cursor_pos]) {
-        let start = cursor_pos;
-        let mut end = cursor_pos;
-        while end < chars.len() && is_word_char(chars[end]) {
-            end += 1;
-        }
-        (start, end, true)
     } else {
         (cursor_pos, cursor_pos, false)
     };
@@ -882,7 +926,7 @@ mod tests {
                 is_next_word: true,
                 query: "привет".into(),
             },
-            vec!["как".into(), "всем".into()],
+            vec!["привет".into(), "как".into(), "всем".into()],
         );
         let ru_next = predictor.suggest("", Some("привет"), "RU");
         assert_eq!(ru_next, vec!["как", "всем"]);
@@ -898,6 +942,29 @@ mod tests {
         );
         let sentence_next = predictor.suggest("", Some("конец."), "RU");
         assert_eq!(sentence_next, vec!["Сегодня"]);
+    }
+
+    #[test]
+    fn test_parse_next_word_suggestions_word_boundary_and_dedup() {
+        let items = [
+            "приветствие мир",
+            "привет привет",
+            "привет hello",
+            "привет как дела",
+            "привет друзья!",
+        ];
+        let ru = parse_next_word_suggestions("Привет", &items, Some("как дела"), "ru");
+        assert_eq!(ru, vec!["как", "друзья"]);
+
+        let en_items = [
+            "hello world",
+            "helloworld",
+            "hello hello",
+            "hello привет",
+            "hello friend",
+        ];
+        let en = parse_next_word_suggestions("hello", &en_items, Some("there friend"), "en");
+        assert_eq!(en, vec!["there", "world", "friend"]);
     }
 
     #[test]
@@ -987,6 +1054,14 @@ mod tests {
         let ctx2 = extract_context_at_cursor(&line2, line2.len());
         assert_eq!(ctx2.current_prefix, "");
         assert_eq!(ctx2.previous_word, Some("Привет".to_string()));
+
+        // Cursor directly before a word ("Привет, |мир") must not target or replace "мир"
+        let line_before: Vec<char> = "Привет, мир".chars().collect();
+        let ctx_before = extract_context_at_cursor(&line_before, 8);
+        assert_eq!(ctx_before.current_prefix, "");
+        assert_eq!(ctx_before.word_start, 8);
+        assert_eq!(ctx_before.word_end, 8);
+        assert_eq!(ctx_before.previous_word, Some("Привет".to_string()));
 
         // Empty line
         let empty: Vec<char> = Vec::new();
